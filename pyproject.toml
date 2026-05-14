@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gehi"
+version = "0.1.0"
+description = "Operator-first historical Google Earth imagery acquisition toolkit."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [
+    {name = "GEHI Contributors"},
+]
+keywords = ["geospatial", "imagery", "google-earth", "historical-imagery", "remote-sensing"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: GIS",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
+dependencies = [
+    "curl_cffi>=0.15.0,<1.0.0",
+    "protobuf>=5.0.0,<7.0.0",
+    "numpy>=2.4.4,<3.0.0",
+    "Pillow>=10.0.0,<13.0.0",
+    "rasterio>=1.4.4,<2.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/P-Coke/GEHi"
+Repository = "https://github.com/P-Coke/GEHi"
+Issues = "https://github.com/P-Coke/GEHi/issues"
+
+[project.scripts]
+gehi = "gehi.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+gehi = ["assets/*.cs"]

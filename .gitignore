@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.coverage
+dist/
+build/
+*.egg-info/
+workspace/
+gehi_workspace*/
+.venv/
+.mypy_cache/
