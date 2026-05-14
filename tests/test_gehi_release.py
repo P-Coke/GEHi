@@ -118,6 +118,13 @@ class GehiReleaseTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("clean_pipeline", text, str(path))
 
+    def test_descriptor_assets_exist(self) -> None:
+        assets_dir = ROOT / "src" / "gehi" / "assets"
+        self.assertTrue((assets_dir / "DbrootV2.desc").exists())
+        self.assertTrue((assets_dir / "Quadtreeset.desc").exists())
+        self.assertFalse((assets_dir / "DbrootV2.cs").exists())
+        self.assertFalse((assets_dir / "Quadtreeset.cs").exists())
+
     @unittest.skipUnless(
         importlib.util.find_spec("rasterio") is not None and importlib.util.find_spec("google.protobuf") is not None,
         "export dependencies are required",

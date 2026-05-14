@@ -3,11 +3,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date, datetime
 from importlib import resources
-import base64
 import concurrent.futures
 import math
 from pathlib import Path
-import re
 import threading
 import time
 from typing import Iterable
@@ -19,9 +17,6 @@ from .config import AppConfig, ProxySlotConfig
 from .download.segment import LocalLandingSegmentWriter
 from .net import build_curl_session
 
-
-DESCRIPTOR_RE = re.compile(r"FromBase64String\((.*?)\);", re.S)
-CHUNK_RE = re.compile(r'"([A-Za-z0-9+/=]+)"')
 DBROOT_URL = "https://khmdb.google.com/dbRoot.v5?db=tm&hl=en&gl=us&output=proto"
 QP_URL = "https://khmdb.google.com/flatfile?db=tm&qp-{path}-q.{epoch}"
 ASSET_URL = "https://khmdb.google.com/flatfile?db=tm&f1-{path}-i.{epoch}-{date_hex}"
@@ -120,22 +115,18 @@ class FastPrefetchResult:
     downloaded_bytes: int
 
 
-def _load_descriptor_text(proto_source_dir: Path | None, file_name: str) -> str:
+def _load_descriptor_bytes(proto_source_dir: Path | None, file_name: str) -> bytes:
     if proto_source_dir is not None:
         path = proto_source_dir / file_name
         if path.exists():
-            return path.read_text(encoding="utf-8")
-    return resources.files("gehi.assets").joinpath(file_name).read_text(encoding="utf-8")
+            return path.read_bytes()
+    return resources.files("gehi.assets").joinpath(file_name).read_bytes()
 
 
 def build_message_factory(proto_source_dir: Path | None) -> dict[str, type]:
     pool = descriptor_pool.DescriptorPool()
-    for file_name in ("DbrootV2.cs", "Quadtreeset.cs"):
-        text = _load_descriptor_text(proto_source_dir, file_name)
-        match = DESCRIPTOR_RE.search(text)
-        if match is None:
-            raise RuntimeError(f"Could not extract protobuf descriptor from {file_name}")
-        payload = base64.b64decode("".join(CHUNK_RE.findall(match.group(1))))
+    for file_name in ("DbrootV2.desc", "Quadtreeset.desc"):
+        payload = _load_descriptor_bytes(proto_source_dir, file_name)
         pool.AddSerializedFile(payload)
     names = [
         "keyhole.dbroot.EncryptedDbRootProto",

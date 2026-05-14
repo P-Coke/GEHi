@@ -130,3 +130,4 @@ Temporary or reproducible data:
 
 - Release notes draft: `docs/RELEASE_NOTES_v0.1.0.md`
 - Manual validation workflow: `docs/MANUAL_VALIDATION.md`
+- Direct z18 smoke demo: `docs/DEMO_DIRECT_Z18_SMOKE.md`
