@@ -51,3 +51,11 @@ This release removes the runtime dependency on the sibling `clean_pipeline` repo
 
 - Source distribution: `dist/gehi-0.1.0.tar.gz`
 - Wheel: `dist/gehi-0.1.0-py3-none-any.whl`
+
+## GitHub Release
+
+When creating the GitHub Release for tag `v0.1.0`:
+
+- use this document as the release body
+- upload both files from `dist/`
+- keep the release title as `GEHI v0.1.0`

@@ -9,6 +9,18 @@ It provides:
 - local `catalog.sqlite` and `metadata.sqlite`
 - formal tile packs plus derived `gpkg`, `tif`, and `jpg` exports
 
+## Showcase
+
+`gehi` is built for reproducible batch download, not one-off screenshots.
+
+- sample-driven scan, task materialization, download, archive, and export
+- direct `z18` smoke run validated on a real sample with `5896` downloaded tiles
+- formal outputs exported as `tif` and `jpg` from the archived catalog
+
+Real `z18` preview from the validation run:
+
+![GEHI z18 preview](docs/images/demo_plot_161_z18_preview.jpg)
+
 ## Status
 
 - Supported platform: Windows-first
@@ -131,3 +143,4 @@ Temporary or reproducible data:
 - Release notes draft: `docs/RELEASE_NOTES_v0.1.0.md`
 - Manual validation workflow: `docs/MANUAL_VALIDATION.md`
 - Direct z18 smoke demo: `docs/DEMO_DIRECT_Z18_SMOKE.md`
+- Release upload checklist: upload `dist/gehi-0.1.0.tar.gz` and `dist/gehi-0.1.0-py3-none-any.whl` to the GitHub Release created from tag `v0.1.0`

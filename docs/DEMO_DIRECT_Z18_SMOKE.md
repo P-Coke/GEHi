@@ -18,7 +18,7 @@ Validate the full chain on a small, real example:
 - Date: 2026-05-14
 - Platform: Windows
 - Package root: `D:\Project\Shrub\gehi`
-- Workspace: `D:\Project\Shrub\gehi_workspace_demo_clean`
+- Workspace: `D:\Project\Shrub\gehi_workspace_demo_final`
 - Network mode: direct
 
 ## Commands
@@ -26,7 +26,7 @@ Validate the full chain on a small, real example:
 Import one sample:
 
 ```powershell
-gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_clean `
+gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_final `
   samples import --input ..\1_Data\Envelop\Shrub_manual_Envelopel.shp --limit 1
 ```
 
@@ -36,36 +36,36 @@ Run one-point z18 scan:
 $env:GEHI_PROXY__PRIMARY__PROXY_URL = ""
 $env:GEHI_PROXY__SECONDARY__PROXY_URL = ""
 
-gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_clean `
+gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_final `
   scan run --strategy point-set --points center=0.5,0.5 --sample-id plot_161 `
-  --run-name demo_clean_z18 --min-zoom 18 --max-zoom 18 `
+  --run-name demo_final_z18 --min-zoom 18 --max-zoom 18 `
   --min-date 1984/01/01 --max-date 2026/12/31
 ```
 
 Build a z18 batch, then keep one task for the smoke run:
 
 ```powershell
-gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_clean `
-  tasks build --zoom 18 --scan-run demo_clean_z18_<timestamp> --min-points-hit 1
+gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_final `
+  tasks build --zoom 18 --scan-run demo_final_z18_<timestamp> --min-points-hit 1
 ```
 
 Run the single-task download:
 
 ```powershell
-gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_clean `
+gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_final `
   download start --zoom 18 --batch-id 2 --workers 1 --bucket-mode sample
 ```
 
 Archive and export:
 
 ```powershell
-gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_clean `
+gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_final `
   archive run --zoom 18 --batch-id 2
 
-gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_clean `
+gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_final `
   export tif --zooms 18 --sample-id plot_161 --replace --compress jpeg --jpeg-quality 80
 
-gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_clean `
+gehi --config .\config\gehi.example.toml --workspace D:\Project\Shrub\gehi_workspace_demo_final `
   export jpg --zooms 18 --sample-id plot_161 --replace --quality 90 --optimize --no-progressive
 ```
 
