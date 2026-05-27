@@ -1,6 +1,6 @@
 # GEHI: Historical Google Earth Research Toolkit
 
-`gehi` is a Windows-first Python package for historical Google Earth scan, download, archive, and export workflows in research settings.
+`gehi` is a Python package for historical Google Earth scan, download, archive, and export workflows in research settings.
 
 It provides:
 
