@@ -137,7 +137,7 @@ jobs:
           args: --release -m crates/gehi-py/Cargo.toml --out dist
           manylinux: ${{ matrix.manylinux }}
           before-script-linux: |
-            dnf install -y cmake clang clang-devel perl-core perl-IPC-Cmd perl-FindBin
+            dnf install -y cmake clang clang-devel perl perl-IPC-Cmd
 
       - uses: actions/upload-artifact@v4
         with:
