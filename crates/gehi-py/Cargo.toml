@@ -1,0 +1,24 @@
+[package]
+name = "gehi-py"
+description = "Python abi3-py39 bindings for GEHi (Google Earth Historical Imagery + Esri Wayback)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lib]
+name = "_gehi"
+crate-type = ["cdylib"]
+
+[dependencies]
+gehi-core.workspace = true
+pyo3.workspace = true
+numpy.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+geojson.workspace = true
+geo-types.workspace = true

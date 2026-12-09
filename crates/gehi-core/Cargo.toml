@@ -1,0 +1,44 @@
+[package]
+name = "gehi-core"
+description = "High-performance Rust engine for Google Earth Historical Imagery and Esri World Imagery Wayback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+tokio.workspace = true
+wreq.workspace = true
+wreq-util.workspace = true
+flate2.workspace = true
+moka.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+dashmap.workspace = true
+bytes.workspace = true
+zune-jpeg.workspace = true
+tiff-writer.workspace = true
+tiff-core.workspace = true
+png.workspace = true
+geo.workspace = true
+geo-types.workspace = true
+geojson.workspace = true
+wkt.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tempfile.workspace = true
+url.workspace = true
+shapefile.workspace = true
+zip.workspace = true
+quick-xml.workspace = true
+regex.workspace = true
+csv.workspace = true
+toml.workspace = true

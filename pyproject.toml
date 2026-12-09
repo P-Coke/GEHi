@@ -1,50 +1,50 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
 
 [project]
 name = "gehi"
-version = "0.1.0"
-description = "Operator-first historical Google Earth imagery acquisition toolkit."
+version = "1.0.0"
+description = "High-performance Rust + Python engine and CLI for Google Earth Historical Imagery and Esri World Imagery Wayback"
 readme = "README.md"
-requires-python = ">=3.11"
-license = "MIT"
-authors = [
-    {name = "GEHI Contributors"},
+license = { file = "LICENSE" }
+authors = [{ name = "P-Coke" }]
+requires-python = ">=3.9"
+keywords = [
+    "google-earth",
+    "historical-imagery",
+    "esri-wayback",
+    "remote-sensing",
+    "geotiff",
+    "geopackage",
+    "gis",
 ]
-keywords = ["geospatial", "imagery", "google-earth", "historical-imagery", "remote-sensing"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
     "Intended Audience :: Science/Research",
-    "Operating System :: Microsoft :: Windows",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: GIS",
-    "Topic :: Scientific/Engineering :: Image Processing",
 ]
 dependencies = [
-    "curl_cffi>=0.15.0,<1.0.0",
-    "protobuf>=5.0.0,<7.0.0",
-    "numpy>=2.4.4,<3.0.0",
-    "Pillow>=10.0.0,<13.0.0",
-    "rasterio>=1.4.4,<2.0.0",
+    "numpy>=1.24",
 ]
 
 [project.urls]
 Homepage = "https://github.com/P-Coke/GEHi"
 Repository = "https://github.com/P-Coke/GEHi"
 Issues = "https://github.com/P-Coke/GEHi/issues"
+Changelog = "https://github.com/P-Coke/GEHi/blob/main/CHANGELOG.md"
 
-[project.scripts]
-gehi = "gehi.cli:main"
-
-[tool.setuptools]
-package-dir = {"" = "src"}
-include-package-data = true
-
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-gehi = ["assets/*.desc"]
+[tool.maturin]
+manifest-path = "crates/gehi-py/Cargo.toml"
+python-source = "python"
+module-name = "gehi._gehi"
+features = ["pyo3/extension-module"]

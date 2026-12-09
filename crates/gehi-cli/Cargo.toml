@@ -1,0 +1,27 @@
+[package]
+name = "gehi-cli"
+description = "Agent-native JSON CLI for Google Earth Historical Imagery and Esri World Imagery Wayback"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "gehi"
+path = "src/main.rs"
+
+[dependencies]
+gehi-core.workspace = true
+mimalloc.workspace = true
+clap.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

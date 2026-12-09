@@ -1,12 +1,33 @@
-__pycache__/
-*.py[cod]
-*.pyd
-.pytest_cache/
-.coverage
+# Rust build artifacts (keep Cargo.lock tracked for reproducible binary builds)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local reference repositories (never commit)
+/ref/
+
+# Python build & caches
+*.whl
+*.egg-info/
 dist/
 build/
-*.egg-info/
-workspace/
-gehi_workspace*/
+__pycache__/
+*.py[cod]
 .venv/
-.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Local runtime caches & imagery outputs
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.gpkg
+*.mbtiles
+*.tif
+*.tiff
+*.tfw
+*.provenance.json
+
+# OS noise
+.DS_Store
+Thumbs.db
