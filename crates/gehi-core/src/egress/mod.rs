@@ -436,14 +436,19 @@ impl Drop for ActiveHedgeGuard {
 }
 
 fn try_acquire_hedge_permit(active_hedges: &Arc<AtomicUsize>) -> Option<ActiveHedgeGuard> {
-    active_hedges
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            (cur < MAX_ACTIVE_HEDGES).then_some(cur + 1)
-        })
-        .ok()
-        .map(|_| ActiveHedgeGuard {
-            active_hedges: Arc::clone(active_hedges),
-        })
+    let mut cur = active_hedges.load(Ordering::Acquire);
+    while cur < MAX_ACTIVE_HEDGES {
+        match active_hedges.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                return Some(ActiveHedgeGuard {
+                    active_hedges: Arc::clone(active_hedges),
+                });
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+    None
 }
 
 enum SlotAttemptOutcome {
