@@ -28,11 +28,11 @@ jobs:
             target: x86_64-unknown-linux-gnu
             bin_name: gehi
             archive: tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             bin_name: gehi
             archive: tar.gz
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
             bin_name: gehi
             archive: tar.gz
@@ -43,11 +43,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libclang-dev nasm perl
+          sudo apt-get install -y cmake ninja-build clang libclang-dev perl
 
       - name: Install native build dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja nasm
+        run: brew install cmake ninja
 
       - name: Install native build dependencies (Windows)
         if: runner.os == 'Windows'
@@ -101,19 +101,19 @@ jobs:
             manylinux: auto
           - os: ubuntu-latest
             target: x86_64
+            manylinux: "2_28"
+          - os: macos-latest
+            target: aarch64-apple-darwin
             manylinux: auto
-          - os: macos-14
-            target: aarch64
-            manylinux: auto
-          - os: macos-13
-            target: x86_64
+          - os: macos-latest
+            target: x86_64-apple-darwin
             manylinux: auto
     steps:
       - uses: actions/checkout@v4
 
       - name: Install native build dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja nasm
+        run: brew install cmake ninja
 
       - name: Install native build dependencies (Windows)
         if: runner.os == 'Windows'
@@ -137,7 +137,7 @@ jobs:
           args: --release -m crates/gehi-py/Cargo.toml --out dist
           manylinux: ${{ matrix.manylinux }}
           before-script-linux: |
-            yum install -y cmake ninja-build clang perl nasm || apt-get update && apt-get install -y cmake ninja-build clang libclang-dev perl nasm
+            dnf install -y cmake clang clang-devel perl-core perl-IPC-Cmd perl-FindBin
 
       - uses: actions/upload-artifact@v4
         with:
