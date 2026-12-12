@@ -1,6 +1,7 @@
 pub mod decode;
 pub mod geotiff;
 pub mod resize;
+pub mod tiff_ifd;
 pub mod xyz;
 
 pub use decode::{
@@ -12,9 +13,10 @@ pub use geotiff::{
     BigTiffMode, Compression, DEFAULT_MAX_RASTER_BYTES, EPSG_4326_GEO_KEY_DIRECTORY,
     GeoTiffMetadata, GeoTiffWriteReport, GeoTiffWriterOptions, JpegPassthroughOptions,
     RasterGridSpec, StreamingGeoTiffWriter, TAG_GEO_KEY_DIRECTORY, TAG_MODEL_PIXEL_SCALE,
-    TAG_MODEL_TIEPOINT, discover_gdalwarp, inspect_geotiff_metadata, reproject_with_gdalwarp,
-    write_preview_png, write_preview_png_with_overwrite, write_world_file,
+    TAG_MODEL_TIEPOINT, bounds_from_geotransform, discover_gdalwarp, inspect_geotiff_metadata,
+    reproject_with_gdalwarp, write_preview_png, write_preview_png_with_overwrite, write_world_file,
     write_world_file_from_geotransform, write_world_file_with_overwrite,
 };
 pub use resize::{ResampleMode, crop_and_upscale_parent};
+pub use tiff_ifd::{TiffIfdReader, TiffLayout};
 pub use xyz::{encode_rgba_png, render_xyz_rgba, xyz_tile_bounds};

@@ -605,25 +605,57 @@ impl PyClient {
         max_tiles: Option<usize>,
         max_date_diff_days: Option<u32>,
         force_no_limit: bool,
+        source: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let parsed_aoi = parse_aoi(py, aoi)?;
         let target_date = parse_optional_date(py, date)?;
         let policy = parse_match_policy(py, match_policy)?;
+        let src = parse_source(py, source)?;
 
-        let opts = DownloadOptions {
-            target_date,
-            match_policy: policy,
-            max_date_diff_days,
-            fallback_levels,
-            max_tiles,
-            force_no_limit,
-            ..DownloadOptions::default()
-        };
-
-        let engine = self.get_engine(py)?;
-        let plan = self.block_on(py, async move {
-            engine.plan_download(&parsed_aoi, zoom, &opts).await
-        })?;
-        to_py_via_serde(py, &plan)
+        match src {
+            ProviderSource::Wayback => {
+                let wb = self.get_wayback(py)?;
+                let eng_cfg = self.get_engine(py)?.config().clone();
+                let eff_max = if force_no_limit {
+                    None
+                } else {
+                    max_tiles.or(eng_cfg.default_max_tiles)
+                };
+                let plan = self.block_on(py, async move {
+                    wb.plan_download(
+                        &parsed_aoi,
+                        zoom,
+                        target_date,
+                        policy,
+                        max_date_diff_days,
+                        eff_max,
+                    )
+                    .await
+                })?;
+                to_py_via_serde(py, &plan)
+            }
+            ProviderSource::Google => {
+                let opts = DownloadOptions {
+                    target_date,
+                    match_policy: policy,
+                    max_date_diff_days,
+                    fallback_levels,
+                    max_tiles,
+                    force_no_limit,
+                    ..DownloadOptions::default()
+                };
+                let engine = self.get_engine(py)?;
+                let plan = self.block_on(py, async move {
+                    engine.plan_download(&parsed_aoi, zoom, &opts).await
+                })?;
+                to_py_via_serde(py, &plan)
+            }
+            ProviderSource::All => Err(to_py_err(
+                py,
+                CoreGehiError::invalid_input(
+                    "plan() requires a single source ('google' or 'wayback'), not 'all'",
+                ),
+            )),
+        }
     }
 }

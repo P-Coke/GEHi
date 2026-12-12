@@ -609,6 +609,77 @@ impl WaybackClient {
 
         Ok(ordered.into_iter().flatten().collect())
     }
+
+    /// Checks whether a Wayback tile is already present in L1 or L3 cache (zero network I/O).
+    pub async fn is_tile_cached(&self, release: &WaybackRelease, tile: WaybackTile) -> bool {
+        let cache_key = format!(
+            "wayback:{}/{}/{}/{}",
+            release.release_num, tile.z, tile.x, tile.y
+        );
+        self.cache
+            .has_tile(
+                &cache_key,
+                release.release_num,
+                release.release_date.0,
+                false,
+            )
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Concurrently fetches a globally deduplicated set of `(release, tile)` pairs across a batch
+    /// of Wayback tasks, returning a shared map keyed by `(release_num, WaybackTile)`.
+    pub async fn fetch_unique_tiles_map(
+        &self,
+        requests: &[(WaybackRelease, WaybackTile)],
+        best_effort: bool,
+    ) -> Result<HashMap<(u32, WaybackTile), Arc<Vec<u8>>>> {
+        let mut unique: Vec<(WaybackRelease, WaybackTile)> = Vec::new();
+        let mut seen: HashSet<(u32, WaybackTile)> = HashSet::with_capacity(requests.len());
+        for (rel, tile) in requests {
+            if seen.insert((rel.release_num, *tile)) {
+                unique.push((rel.clone(), *tile));
+            }
+        }
+        if unique.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let max_inflight = self.egress.total_max_concurrency().clamp(1, 64);
+        let sem = Arc::new(Semaphore::new(max_inflight));
+        let mut join_set = JoinSet::new();
+
+        for (rel, tile) in unique {
+            let permit = Arc::clone(&sem)
+                .acquire_owned()
+                .await
+                .map_err(|_| GehiError::cancelled("Wayback batch prefetch semaphore closed"))?;
+            let client = self.clone();
+            join_set.spawn(async move {
+                let _permit = permit;
+                let res = client.fetch_tile_jpeg(&rel, tile).await;
+                (rel.release_num, tile, res)
+            });
+        }
+
+        let mut map: HashMap<(u32, WaybackTile), Arc<Vec<u8>>> = HashMap::with_capacity(seen.len());
+        while let Some(joined) = join_set.join_next().await {
+            let (rel_num, tile, res) = joined
+                .map_err(|e| GehiError::io(format!("Wayback batch prefetch task panicked: {e}")))?;
+            match res {
+                Ok(bytes) => {
+                    map.insert((rel_num, tile), Arc::new(bytes));
+                }
+                Err(_) if best_effort => {}
+                Err(err) => {
+                    join_set.abort_all();
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(map)
+    }
 }
 
 fn select_representative_tiles(tiles: &[WaybackTile], max_samples: usize) -> Vec<WaybackTile> {

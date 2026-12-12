@@ -1,6 +1,7 @@
 """Minimal example: query historical dates and download a zero-reencode GeoTIFF."""
 
 from pathlib import Path
+
 import gehi
 
 

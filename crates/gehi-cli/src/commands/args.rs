@@ -535,6 +535,10 @@ pub struct DownloadArgs {
     #[arg(long = "provenance", default_value_t = false)]
     pub provenance: bool,
 
+    /// Write STAC 1.0.0 Item JSON sidecar (`<output>.stac.json`)
+    #[arg(long = "stac", default_value_t = false)]
+    pub stac: bool,
+
     /// Write sibling .tfw world file alongside GeoTIFF
     #[arg(long = "world-file", default_value_t = false)]
     pub world_file: bool,
@@ -650,6 +654,10 @@ pub struct BatchArgs {
     #[arg(long = "provenance", default_value_t = false)]
     pub provenance: bool,
 
+    /// Write STAC 1.0.0 Collection and Items into this directory
+    #[arg(long = "out-stac", value_name = "DIR")]
+    pub out_stac: Option<PathBuf>,
+
     /// Write sibling .tfw world files
     #[arg(long = "world-file", default_value_t = false)]
     pub world_file: bool,
@@ -703,6 +711,10 @@ pub struct DumpArgs {
     /// Output directory for dumped JPEG tiles
     #[arg(short = 'o', long = "output", value_name = "DIR")]
     pub output: PathBuf,
+
+    /// Imagery source: google (default) or wayback
+    #[arg(long = "source", value_enum, default_value_t = CliSource::Google)]
+    pub source: CliSource,
 
     /// Relative filename template (placeholders: {z},{col},{row},{path},{date},{epoch},{provider})
     #[arg(

@@ -1075,3 +1075,204 @@ fn test_sanitize_gpkg_table_name_normalizes_edge_cases() {
     let long = "a".repeat(200);
     assert_eq!(sanitize_gpkg_table_name(&long).len(), 128);
 }
+
+#[test]
+fn test_streaming_pure_rust_cog_jpeg_source_and_temp_spill() {
+    use gehi_core::raster::{TiffIfdReader, inspect_geotiff_metadata};
+    use gehi_core::tile::Aoi;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let src_jpeg = tmp.path().join("src_jpeg.tif");
+
+    // Create a 512x512 RGB JPEG-compressed GeoTIFF (786,432 uncompressed bytes).
+    let bbox = BBox::new(0.0, 0.0, 90.0, 90.0).unwrap();
+    let aoi = Aoi::from_bbox(bbox);
+    let grid = RasterGridSpec::from_bbox(&bbox, 3).unwrap();
+    let mut writer = StreamingGeoTiffWriter::create(
+        &src_jpeg,
+        grid,
+        GeoTiffWriterOptions {
+            compression: Compression::Jpeg { quality: 85 },
+            alpha: false,
+            ..GeoTiffWriterOptions::default()
+        },
+    )
+    .unwrap();
+
+    let solid = RgbTile::solid(64, 128, 192);
+    let tiles = aoi.tiles_for_zoom(3).unwrap();
+    let placed: Vec<_> = tiles.iter().map(|t| (t.clone(), &solid)).collect();
+    for stripe_row in 0..grid.tiles_down() {
+        writer
+            .write_stripe_from_tiles(stripe_row, &placed, None)
+            .unwrap();
+    }
+    writer.finish_with_overwrite(true).unwrap();
+
+    // 1. TiffIfdReader must parse JPEG compression (7), EPSG:4326, and decode pixels cleanly.
+    let mut reader = TiffIfdReader::open(&src_jpeg).unwrap();
+    assert_eq!(reader.compression, 7);
+    assert_eq!(reader.bands, 3);
+    assert_eq!(reader.epsg_code(), Some(4326));
+    let mut stripe = vec![0u8; (reader.width as usize) * 16 * 3];
+    let rows = reader.read_stripe(0, 16, &mut stripe).unwrap();
+    assert_eq!(rows, 16);
+    assert!((i32::from(stripe[0]) - 64).abs() <= 5);
+    assert!((i32::from(stripe[1]) - 128).abs() <= 5);
+    assert!((i32::from(stripe[2]) - 192).abs() <= 5);
+
+    // 2. Build pure-Rust overviews directly from JPEG source with tight max_raster_bytes
+    // smaller than the full image (forcing streaming IFD0 + disk spill for 1/2 plane).
+    let full_bytes = u64::from(reader.width) * u64::from(reader.height) * 3;
+    let tight_limit = (u64::from(reader.width) * 64 * 3) + 1024;
+    assert!(tight_limit < full_bytes);
+    let dst_cog = tmp.path().join("jpeg_streamed_ov.tif");
+    let rep = build_cog_or_overviews(
+        &src_jpeg,
+        &dst_cog,
+        &CogOptions {
+            force_pure_rust: true,
+            block_size: 64,
+            overview_levels: vec![2, 4],
+            max_raster_bytes: Some(tight_limit),
+            overwrite: true,
+            ..CogOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.backend, CogBackend::PureRustTiledOverviews);
+    assert_eq!(rep.overview_levels, vec![2, 4]);
+    let meta = inspect_geotiff_metadata(&dst_cog, None).unwrap();
+    assert_eq!(meta.width, reader.width);
+    assert_eq!(meta.height, reader.height);
+}
+
+#[test]
+fn test_stac_1_0_item_and_collection_export() {
+    use gehi_core::export::{
+        PROJ_EXTENSION_URI, STAC_VERSION, StacItemInput, write_stac_collection, write_stac_item,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let tif_4326 = tmp.path().join("scene_2024.tif");
+
+    // Write a tiny EPSG:4326 GeoTIFF on disk so from_geotiff_path can inspect it directly.
+    let bbox = BBox::new(10.0, 20.0, 15.0, 25.0).unwrap();
+    let aoi = gehi_core::tile::Aoi::from_bbox(bbox);
+    let grid = RasterGridSpec::from_bbox(&bbox, 3).unwrap();
+    let mut writer = StreamingGeoTiffWriter::create(
+        &tif_4326,
+        grid,
+        GeoTiffWriterOptions {
+            compression: Compression::Deflate,
+            alpha: false,
+            ..GeoTiffWriterOptions::default()
+        },
+    )
+    .unwrap();
+    let solid = RgbTile::solid(120, 130, 140);
+    let tiles = aoi.tiles_for_zoom(3).unwrap();
+    let placed: Vec<_> = tiles.iter().map(|t| (t.clone(), &solid)).collect();
+    for stripe_row in 0..grid.tiles_down() {
+        writer
+            .write_stripe_from_tiles(stripe_row, &placed, None)
+            .unwrap();
+    }
+    writer.finish_with_overwrite(true).unwrap();
+
+    // 1. Single STAC 1.0.0 Item from disk GeoTIFF
+    let item1 = StacItemInput::from_geotiff_path(
+        Some("scene-2024".to_owned()),
+        &tif_4326,
+        "google_earth",
+        Some("2024-06-15".to_owned()),
+        true,
+    )
+    .unwrap();
+    let item_path = tmp.path().join("scene_2024.stac.json");
+    let item_rep = write_stac_item(&item1, &item_path, true).unwrap();
+    assert_eq!(item_rep.stac_version, STAC_VERSION);
+    let item_doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&item_path).unwrap()).unwrap();
+    assert_eq!(item_doc["type"], "Feature");
+    assert_eq!(item_doc["stac_version"], "1.0.0");
+    assert_eq!(item_doc["stac_extensions"][0], PROJ_EXTENSION_URI);
+    assert_eq!(item_doc["id"], "scene-2024");
+    assert_eq!(item_doc["properties"]["datetime"], "2024-06-15T00:00:00Z");
+    assert_eq!(item_doc["properties"]["proj:epsg"], 4326);
+    assert_eq!(
+        item_doc["properties"]["proj:shape"],
+        serde_json::json!([grid.height, grid.width])
+    );
+    // Verify affine transform order [px_w, 0, origin_x, 0, -px_h, origin_y]
+    assert_eq!(
+        item_doc["properties"]["proj:transform"][2],
+        serde_json::json!(grid.geotransform[0])
+    );
+    assert_eq!(
+        item_doc["properties"]["proj:transform"][5],
+        serde_json::json!(grid.geotransform[3])
+    );
+    assert_eq!(item_doc["assets"]["visual"]["href"], "./scene_2024.tif");
+    assert_eq!(
+        item_doc["assets"]["visual"]["type"],
+        "image/tiff; application=geotiff; profile=cloud-optimized"
+    );
+
+    // 2. STAC 1.0.0 Collection aggregating EPSG:4326 + EPSG:3857 items
+    let item2 = StacItemInput {
+        id: "wayback-2023".to_owned(),
+        asset_path: tmp.path().join("wb_2023.tif"),
+        thumbnail_path: Some(tmp.path().join("wb_2023.png")),
+        source: "esri_wayback".to_owned(),
+        datetime: Some("2023-05-01".to_owned()),
+        crs: "EPSG:3857".to_owned(),
+        width: 512,
+        height: 512,
+        bands: 3,
+        geotransform: [1000.0, 1.0, 0.0, 2000.0, 0.0, -1.0],
+        bbox_wgs84: BBox::new(116.0, 39.0, 117.0, 40.0).unwrap(),
+        is_cog: false,
+        effective_compression: Some("jpeg_passthrough".to_owned()),
+        exact_date_ratio: Some(1.0),
+        zoom: Some(16),
+        release_num: Some(12345),
+    };
+
+    let stac_dir = tmp.path().join("stac_out");
+    let coll_rep = write_stac_collection(
+        "test-coll",
+        "Test Collection",
+        "Unit test STAC collection",
+        &[item1, item2],
+        &stac_dir,
+        true,
+    )
+    .unwrap();
+    assert_eq!(coll_rep.item_count, 2);
+    assert!(coll_rep.collection_path.is_file());
+
+    let coll_doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&coll_rep.collection_path).unwrap()).unwrap();
+    assert_eq!(coll_doc["type"], "Collection");
+    assert_eq!(coll_doc["stac_version"], "1.0.0");
+    assert_eq!(
+        coll_doc["extent"]["temporal"]["interval"],
+        serde_json::json!([["2023-05-01T00:00:00Z", "2024-06-15T00:00:00Z"]])
+    );
+    let spatial = coll_doc["extent"]["spatial"]["bbox"][0].as_array().unwrap();
+    assert!(spatial[0].as_f64().unwrap() <= 10.0);
+    assert!(spatial[2].as_f64().unwrap() >= 117.0);
+
+    // Check item relative asset href from stac_out/items/*.json -> ../../wb_2023.tif
+    let item2_doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&coll_rep.item_paths[1]).unwrap()).unwrap();
+    assert_eq!(item2_doc["collection"], "test-coll");
+    assert_eq!(item2_doc["properties"]["proj:epsg"], 3857);
+    assert_eq!(item2_doc["properties"]["gehi:release_num"], 12345);
+    assert_eq!(item2_doc["assets"]["visual"]["href"], "../../wb_2023.tif");
+    assert_eq!(
+        item2_doc["assets"]["thumbnail"]["href"],
+        "../../wb_2023.png"
+    );
+}

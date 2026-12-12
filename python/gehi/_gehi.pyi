@@ -4,7 +4,7 @@ import datetime
 import os
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from types import TracebackType
-from typing import Any, Literal, Protocol, TypedDict, Union
+from typing import Any, Literal, Protocol, TypedDict
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,11 +19,11 @@ class GeoInterface(Protocol):
     @property
     def __geo_interface__(self) -> Mapping[str, Any]: ...
 
-PathLike = Union[str, os.PathLike[str]]
+PathLike = str | os.PathLike[str]
 BBoxTuple = tuple[float, float, float, float]
-AoiInput = Union[BBoxTuple, Sequence[float], Mapping[str, Any], str, os.PathLike[str], GeoInterface]
-DateInput = Union[str, datetime.date, datetime.datetime, int]
-FeaturesInput = Union[PathLike, Mapping[str, Any], Iterable[Mapping[str, Any]]]
+AoiInput = BBoxTuple | Sequence[float] | Mapping[str, Any] | str | os.PathLike[str] | GeoInterface
+DateInput = str | datetime.date | datetime.datetime | int
+FeaturesInput = PathLike | Mapping[str, Any] | Iterable[Mapping[str, Any]]
 
 CacheModeStr = Literal["meta", "meta_only", "full", "off"]
 MatchPolicyStr = Literal["exact", "on_or_before", "closest_before", "closest", "on_or_after", "closest_after"]
@@ -128,8 +128,9 @@ class QuadtreePacketDict(TypedDict):
 
 class SelectionRuleSpec(TypedDict, total=False):
     feature_id: str | None
-    kind: Literal["exact_dates", "date_window", "yearly"]
+    kind: Literal["exact_dates", "date_window", "yearly", "latest_n"]
     dates: Sequence[DateInput]
+    n: int
     from_year: int
     to_year: int
     season_from: tuple[int, int] | str | None
@@ -140,6 +141,7 @@ class SelectionRuleSpec(TypedDict, total=False):
 
 class BatchTaskSpec(TypedDict, total=False):
     id: str
+    source: DownloadSourceStr | Literal["google_earth", "esri_wayback"]
     aoi: AoiInput
     zoom: int
     out_path: PathLike
@@ -196,6 +198,14 @@ def tile_from_row_col(row: int, col: int, level: int) -> KeyholeTileDict: ...
 def aoi_to_tiles(aoi: AoiInput, zoom: int) -> list[KeyholeTileDict]: ...
 def tiles_to_packet_prefixes(paths: Iterable[str | Mapping[str, Any]]) -> list[str]: ...
 def read_features(path: PathLike, id_field: str | None = None) -> list[FeatureDict]: ...
+def export_stac(
+    items: PathLike | Mapping[str, Any] | Iterable[PathLike | Mapping[str, Any]],
+    out_path: PathLike,
+    collection_id: str = "gehi-collection",
+    title: str = "GEHi Imagery Collection",
+    description: str = "STAC 1.0.0 collection exported by GEHi",
+    overwrite: bool = False,
+) -> dict[str, Any]: ...
 
 # ---------------------------------------------------------------------------
 # Client
@@ -328,6 +338,7 @@ class Client:
         max_tiles: int | None = None,
         max_date_diff_days: int | None = None,
         force_no_limit: bool = False,
+        source: DownloadSourceStr = "google",
     ) -> dict[str, Any]: ...
     def download_geotiff(
         self,
@@ -357,6 +368,7 @@ class Client:
         overviews: bool = False,
         cog: bool = False,
         max_raster_mb: int | None = None,
+        stac_json: bool | PathLike | None = None,
     ) -> dict[str, Any]: ...
     def download_batch(
         self,
@@ -402,6 +414,7 @@ class Client:
         max_date_diff_days: int | None = None,
         force_no_limit: bool = False,
         max_raster_mb: int | None = None,
+        source: DownloadSourceStr = "google",
     ) -> tuple[NDArray[np.uint8], RasterMetaDict]: ...
     def render_xyz_tile(
         self,
@@ -425,6 +438,7 @@ class Client:
         max_date_diff_days: int | None = None,
         format_template: str | None = None,
         progress_cb: ProgressCallback | None = None,
+        source: DownloadSourceStr = "google",
     ) -> dict[str, Any]: ...
     def dbroot_info(self, force_refresh: bool = False) -> dict[str, Any]: ...
     def provider_copyright(self, provider_id: int) -> str | None: ...

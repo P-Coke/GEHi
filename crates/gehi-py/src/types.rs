@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -627,7 +627,7 @@ fn parse_single_rule_dict(py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<
             to_py_err(
                 py,
                 CoreGehiError::invalid_input(
-                    "Selection rule dict missing 'kind' ('exact_dates', 'date_window', or 'yearly')",
+                    "Selection rule dict missing 'kind' ('exact_dates', 'date_window', 'yearly', or 'latest_n')",
                 ),
             )
         })?
@@ -719,10 +719,26 @@ fn parse_single_rule_dict(py: Python<'_>, dict: &Bound<'_, PyDict>) -> PyResult<
                 min_coverage,
             })
         }
+        "latest_n" | "latest" => {
+            let n: usize = dict
+                .get_item("n")?
+                .ok_or_else(|| {
+                    to_py_err(
+                        py,
+                        CoreGehiError::invalid_input("latest_n rule missing 'n'"),
+                    )
+                })?
+                .extract()?;
+            let min_coverage: f64 = match dict.get_item("min_coverage")? {
+                Some(v) if !v.is_none() => v.extract()?,
+                _ => 0.0,
+            };
+            Ok(SelectionRule::LatestN { n, min_coverage })
+        }
         other => Err(to_py_err(
             py,
             CoreGehiError::invalid_input(format!(
-                "Unknown selection rule kind '{other}'; expected 'exact_dates', 'date_window', or 'yearly'"
+                "Unknown selection rule kind '{other}'; expected 'exact_dates', 'date_window', 'yearly', or 'latest_n'"
             )),
         )),
     }
@@ -773,6 +789,7 @@ pub fn batch_task_to_py<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("id", &task.id)?;
+    d.set_item("source", task.source.as_str())?;
     d.set_item(
         "aoi",
         json_value_to_py(py, &aoi_to_geojson_value(&task.aoi))?,
@@ -819,40 +836,7 @@ pub fn batch_task_to_py<'py>(
 }
 
 pub fn validate_template_safety(py: Python<'_>, template: &str) -> PyResult<()> {
-    let trimmed = template.trim();
-    if trimmed.is_empty() {
-        return Err(to_py_err(
-            py,
-            CoreGehiError::invalid_input("format_template cannot be empty"),
-        ));
-    }
-    if trimmed.contains('\0') {
-        return Err(to_py_err(
-            py,
-            CoreGehiError::invalid_input("format_template cannot contain NUL bytes"),
-        ));
-    }
-    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
-        return Err(to_py_err(
-            py,
-            CoreGehiError::invalid_input("format_template must be a relative path"),
-        ));
-    }
-    let p = Path::new(trimmed);
-    for comp in p.components() {
-        match comp {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(to_py_err(
-                    py,
-                    CoreGehiError::invalid_input(format!(
-                        "Unsafe path component in format_template '{trimmed}': path traversal and absolute paths are forbidden"
-                    )),
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
+    gehi_core::fs_util::validate_relative_template(template).map_err(|e| to_py_err(py, e))
 }
 
 /// Parses a required date from ISO `YYYY-MM-DD` string, `datetime.date`, or raw packed `int`.
@@ -1195,6 +1179,41 @@ pub fn raster_buffer_to_py<'py>(
     meta.set_item("resolved_tiles", buf.resolved_tiles)?;
     meta.set_item("missing_tiles", buf.missing_tiles)?;
     meta.set_item("actual_dates", buf.actual_dates)?;
+
+    Ok((py_arr, meta))
+}
+
+pub fn wayback_raster_buffer_to_py<'py>(
+    py: Python<'py>,
+    buf: gehi_core::provider::WaybackRasterBuffer,
+) -> PyResult<(Bound<'py, PyArray3<u8>>, Bound<'py, PyDict>)> {
+    let arr = Array3::from_shape_vec(
+        (buf.height as usize, buf.width as usize, buf.bands),
+        buf.data,
+    )
+    .map_err(|e| {
+        to_py_err(
+            py,
+            CoreGehiError::protocol(format!("Failed to shape Wayback raster NumPy array: {e}")),
+        )
+    })?;
+    let py_arr = arr.into_pyarray(py);
+
+    let meta = PyDict::new(py);
+    meta.set_item("source", "wayback")?;
+    meta.set_item("width", buf.width)?;
+    meta.set_item("height", buf.height)?;
+    meta.set_item("bands", buf.bands)?;
+    meta.set_item("crs", buf.crs)?;
+    meta.set_item("geotransform", buf.geotransform.to_vec())?;
+    meta.set_item("bounds", bbox_to_py(py, buf.bounds)?)?;
+    meta.set_item("pixel_size", buf.geotransform[1])?;
+    meta.set_item("release_num", buf.release_num)?;
+    meta.set_item("release_date", &buf.release_date)?;
+    meta.set_item("total_tiles", buf.total_tiles)?;
+    meta.set_item("resolved_tiles", buf.resolved_tiles)?;
+    meta.set_item("missing_tiles", buf.missing_tiles)?;
+    meta.set_item("actual_dates", vec![buf.release_date])?;
 
     Ok((py_arr, meta))
 }

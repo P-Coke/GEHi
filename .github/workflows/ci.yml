@@ -112,7 +112,12 @@ jobs:
           python-version: "3.11"
 
       - name: Install build & test tools
-        run: python -m pip install --upgrade pip maturin pytest numpy pillow
+        run: python -m pip install --upgrade pip maturin pytest numpy pillow ruff mypy
+
+      - name: Lint & type-check Python package and examples
+        run: |
+          ruff check python examples
+          mypy python/gehi examples
 
       - name: Build abi3 wheel
         run: maturin build --release -m crates/gehi-py/Cargo.toml --out dist

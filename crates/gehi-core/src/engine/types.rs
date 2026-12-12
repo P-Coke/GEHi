@@ -2,7 +2,7 @@
 
 use crate::cache::CacheStats;
 use crate::egress::EgressMetrics;
-use crate::engine::config::{DateMatchPolicy, DownloadOptions};
+use crate::engine::config::{DateMatchPolicy, DownloadOptions, ImagerySource};
 use crate::error::GehiError;
 use crate::proto::{DatedTileRecord, DbRoot};
 use crate::raster::{RasterGridSpec, RgbTile};
@@ -149,6 +149,12 @@ pub struct ProvenanceReport {
     pub exact_date_ratio: f64,
     pub actual_date_counts: BTreeMap<String, usize>,
     pub providers: BTreeMap<u32, String>,
+    /// Effective GeoTIFF compression actually written (`"jpeg_passthrough"`, `"deflate"`, `"zstd"`, `"lzw"`, `"jpeg"`, `"none"`).
+    #[serde(default)]
+    pub effective_compression: String,
+    /// Whether the output pixel grid was snapped outward to native 256px tile boundaries (e.g. `jpeg_passthrough`).
+    #[serde(default)]
+    pub grid_snapped_to_tiles: bool,
 }
 
 /// Final report returned by [`crate::engine::GehiEngine::download_geotiff`].
@@ -177,6 +183,12 @@ pub struct DownloadReport {
     pub provenance_path: Option<PathBuf>,
     pub provenance: ProvenanceReport,
     pub elapsed_ms: u64,
+    /// Effective GeoTIFF compression actually written (`"jpeg_passthrough"`, `"deflate"`, `"zstd"`, `"lzw"`, `"jpeg"`, `"none"`).
+    #[serde(default)]
+    pub effective_compression: String,
+    /// Whether the output pixel grid was snapped outward to native 256px tile boundaries (e.g. `jpeg_passthrough`).
+    #[serde(default)]
+    pub grid_snapped_to_tiles: bool,
 }
 
 /// Summary returned by [`crate::engine::GehiEngine::dump_tiles`].
@@ -307,6 +319,7 @@ pub struct BatchDownloadTask {
     pub zoom: u8,
     pub out_path: PathBuf,
     pub options: DownloadOptions,
+    pub source: ImagerySource,
 }
 
 /// Result of a single task in [`crate::engine::GehiEngine::download_batch`].

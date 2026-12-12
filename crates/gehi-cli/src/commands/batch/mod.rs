@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use manifest::{detect_is_catalog_csv, parse_jsonl_tasks, parse_rules_file};
-use pack::{exec_batch_gpkg, exec_batch_mbtiles, exec_batch_wayback_tif};
+use pack::{exec_batch_gpkg, exec_batch_mbtiles, exec_batch_wayback_tif, run_wayback_tif_tasks};
 
 pub async fn exec_batch(
     global: &GlobalArgs,
@@ -28,12 +28,12 @@ pub async fn exec_batch(
     cancel: Arc<AtomicBool>,
     warnings: &mut Vec<String>,
 ) -> CommandExecution {
-    if args.source == CliSource::All {
+    if args.source == CliSource::All && args.pack != CliPackFormat::Tif {
         return fail_early(
             GehiError::invalid_input(
-                "gehi batch requires a concrete --source ('google' or 'wayback'), not 'all'",
+                "gehi batch --source all is only supported with --pack tif (gpkg/mbtiles require a single native CRS)",
             )
-            .with_hint("Use --source google or --source wayback for batch downloads."),
+            .with_hint("Use --pack tif for mixed dual-source batches, or pass --source google / --source wayback for gpkg/mbtiles."),
             warnings,
         );
     }
@@ -205,7 +205,30 @@ pub async fn exec_batch(
                 };
                 (cat, None)
             }
-            CliSource::All => unreachable!(),
+            CliSource::All => {
+                let engine = match GehiEngine::new(cfg.clone()) {
+                    Ok(e) => e,
+                    Err(e) => return fail_early(e, warnings),
+                };
+                let mut g_opts = cat_opts.clone();
+                g_opts.source = ImagerySource::GoogleEarth;
+                let mut cat = match engine.query_catalog(&features, &g_opts).await {
+                    Ok(c) => c,
+                    Err(e) => return fail_early(e, warnings),
+                };
+                let client = match build_wayback_client(&cfg) {
+                    Ok(c) => c,
+                    Err(e) => return fail_early(e, warnings),
+                };
+                let mut wb_opts = cat_opts.clone();
+                wb_opts.source = ImagerySource::EsriWayback;
+                let wb_cat = match query_wayback_catalog(&client, &features, &wb_opts).await {
+                    Ok(c) => c,
+                    Err(e) => return fail_early(e, warnings),
+                };
+                cat.merge(wb_cat);
+                (cat, Some(engine))
+            }
         };
 
         let compiled = match compile_selection(&catalog, &features, &rules, &out_dir, &base_opts) {
@@ -284,8 +307,12 @@ pub async fn exec_batch(
         CliPackFormat::Tif => {}
     }
 
-    // --pack tif + --source wayback
-    if args.source == CliSource::Wayback {
+    // --pack tif: split tasks by per-task source so pure Google, pure Wayback, and mixed
+    // dual-source (`--source all` or mixed catalog.csv/JSONL) all route cleanly!
+    let has_wayback = tasks.iter().any(|t| t.source == ImagerySource::EsriWayback);
+    let has_google = tasks.iter().any(|t| t.source != ImagerySource::EsriWayback);
+
+    if args.source == CliSource::Wayback || (has_wayback && !has_google) {
         return exec_batch_wayback_tif(
             global,
             args,
@@ -297,88 +324,299 @@ pub async fn exec_batch(
         .await;
     }
 
-    // --pack tif + --source google -> GehiEngine's Global Flattened Batch Scheduler!
-    let engine = match existing_engine {
-        Some(e) => e,
-        None => {
-            let cfg = match build_engine_config(global, warnings, None, args.max_raster_mb) {
-                Ok(c) => c,
-                Err(e) => return fail_early(e, warnings),
-            };
-            match GehiEngine::new(cfg) {
-                Ok(e) => e,
-                Err(e) => return fail_early(e, warnings),
+    if !has_wayback {
+        // Pure Google Earth -> GehiEngine's Global Flattened Batch Scheduler!
+        let engine = match existing_engine {
+            Some(e) => e,
+            None => {
+                let cfg = match build_engine_config(global, warnings, None, args.max_raster_mb) {
+                    Ok(c) => c,
+                    Err(e) => return fail_early(e, warnings),
+                };
+                match GehiEngine::new(cfg) {
+                    Ok(e) => e,
+                    Err(e) => return fail_early(e, warnings),
+                }
             }
-        }
-    };
+        };
 
-    let batch_opts = BatchOptions {
-        max_active_tasks: args.max_active_tasks.clamp(1, 32),
-        max_ram_bytes: args.max_ram_mb.max(16).saturating_mul(1024 * 1024),
-        job_dir: effective_job_dir.clone(),
-        retry_only_retryable: args.retry_only_retryable,
-    };
+        let batch_opts = BatchOptions {
+            max_active_tasks: args.max_active_tasks.clamp(1, 32),
+            max_ram_bytes: args.max_ram_mb.max(16).saturating_mul(1024 * 1024),
+            job_dir: effective_job_dir.clone(),
+            retry_only_retryable: args.retry_only_retryable,
+        };
 
-    let progress = build_progress_callback(resolve_progress_mode(global.progress));
-    let res = engine
-        .download_batch_with_options(tasks, &batch_opts, Some(cancel), progress)
-        .await;
-    let metrics = Some(engine.metrics());
+        let progress = build_progress_callback(resolve_progress_mode(global.progress));
+        let res = engine
+            .download_batch_with_options(tasks, &batch_opts, Some(cancel), progress)
+            .await;
+        let metrics = Some(engine.metrics());
 
-    match res {
-        Ok(raw_results) => {
-            let (failed_jsonl, failed_csv) = match effective_job_dir.as_ref() {
-                Some(dir) => (
-                    Some(dir.join("failed_tasks.jsonl")),
-                    Some(dir.join("failed_tasks.csv")),
-                ),
-                None => (None, None),
-            };
-            let mut summary = summarize_batch_results(
-                out_dir_opt,
-                effective_job_dir,
-                failed_jsonl,
-                failed_csv,
-                raw_results,
-            );
-            if args.cog || args.overviews {
-                for item in &mut summary.results {
-                    if item.ok && item.report.is_some() {
-                        match apply_cog_or_overviews(
-                            &item.out_path,
-                            base_opts.compression,
-                            base_opts.bigtiff,
-                            args.cog,
-                            args.overviews,
-                        )
-                        .await
-                        {
-                            Ok(c) => item.cog = c,
-                            Err(e) => warnings.push(format!(
-                                "COG/overviews failed for '{}': {}",
-                                item.out_path.display(),
-                                e.message
-                            )),
+        return match res {
+            Ok(raw_results) => {
+                let (failed_jsonl, failed_csv) = match effective_job_dir.as_ref() {
+                    Some(dir) => (
+                        Some(dir.join("failed_tasks.jsonl")),
+                        Some(dir.join("failed_tasks.csv")),
+                    ),
+                    None => (None, None),
+                };
+                let mut summary = summarize_batch_results(
+                    out_dir_opt,
+                    effective_job_dir,
+                    failed_jsonl,
+                    failed_csv,
+                    raw_results,
+                );
+                if args.cog || args.overviews {
+                    for item in &mut summary.results {
+                        if item.ok && item.report.is_some() {
+                            match apply_cog_or_overviews(
+                                &item.out_path,
+                                base_opts.compression,
+                                base_opts.bigtiff,
+                                args.cog,
+                                args.overviews,
+                            )
+                            .await
+                            {
+                                Ok(c) => item.cog = c,
+                                Err(e) => warnings.push(format!(
+                                    "COG/overviews failed for '{}': {}",
+                                    item.out_path.display(),
+                                    e.message
+                                )),
+                            }
                         }
                     }
                 }
+                if let Some(ref stac_dir) = args.out_stac {
+                    let stac_items: Vec<gehi_core::export::StacItemInput> = summary
+                        .results
+                        .iter()
+                        .filter_map(|item| {
+                            item.report.as_ref().map(|rep| {
+                                gehi_core::export::StacItemInput::from_download_report(
+                                    &item.id,
+                                    rep,
+                                    item.cog.is_some() && args.cog,
+                                )
+                            })
+                        })
+                        .collect();
+                    match gehi_core::export::write_stac_collection(
+                        "gehi-batch",
+                        "GEHi Batch Imagery Collection",
+                        "STAC 1.0.0 collection generated by gehi batch",
+                        &stac_items,
+                        stac_dir,
+                        args.overwrite,
+                    ) {
+                        Ok(rep) => summary.stac_collection_path = Some(rep.collection_path),
+                        Err(e) => {
+                            warnings.push(format!("STAC collection export failed: {}", e.message))
+                        }
+                    }
+                }
+                if summary.failed > 0 {
+                    warnings.push(format!(
+                        "{}/{} batch tasks failed; inspect data.results for per-task errors.",
+                        summary.failed, summary.total
+                    ));
+                }
+                CommandExecution {
+                    result: Ok(CommandOutput::Batch(summary)),
+                    warnings: std::mem::take(warnings),
+                    metrics,
+                }
             }
-            if summary.failed > 0 {
-                warnings.push(format!(
-                    "{}/{} batch tasks failed; inspect data.results for per-task errors.",
-                    summary.failed, summary.total
-                ));
-            }
-            CommandExecution {
-                result: Ok(CommandOutput::Batch(summary)),
+            Err(e) => CommandExecution {
+                result: Err(e),
                 warnings: std::mem::take(warnings),
                 metrics,
+            },
+        };
+    }
+
+    // Mixed dual-source GeoTIFF batch: dispatch Google and Wayback subsets independently and
+    // merge results in original task order with a unified JobLedger and optional STAC Collection.
+    let total_tasks = tasks.len();
+    let mut google_indices = Vec::new();
+    let mut google_tasks = Vec::new();
+    let mut wayback_indices = Vec::new();
+    let mut wayback_tasks = Vec::new();
+    for (idx, task) in tasks.into_iter().enumerate() {
+        if task.source == ImagerySource::EsriWayback {
+            wayback_indices.push(idx);
+            wayback_tasks.push(task);
+        } else {
+            google_indices.push(idx);
+            google_tasks.push(task);
+        }
+    }
+
+    let mut ordered: Vec<Option<crate::output::CliBatchTaskResult>> = vec![None; total_tasks];
+    let mut metrics = None;
+
+    if !google_tasks.is_empty() {
+        let engine = match existing_engine {
+            Some(e) => e,
+            None => {
+                let cfg = match build_engine_config(global, warnings, None, args.max_raster_mb) {
+                    Ok(c) => c,
+                    Err(e) => return fail_early(e, warnings),
+                };
+                match GehiEngine::new(cfg) {
+                    Ok(e) => e,
+                    Err(e) => return fail_early(e, warnings),
+                }
+            }
+        };
+        let batch_opts = BatchOptions {
+            max_active_tasks: args.max_active_tasks.clamp(1, 32),
+            max_ram_bytes: args.max_ram_mb.max(16).saturating_mul(1024 * 1024),
+            job_dir: effective_job_dir.clone(),
+            retry_only_retryable: args.retry_only_retryable,
+        };
+        let progress = build_progress_callback(resolve_progress_mode(global.progress));
+        let raw_results = match engine
+            .download_batch_with_options(google_tasks, &batch_opts, Some(cancel), progress)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return CommandExecution {
+                    result: Err(e),
+                    warnings: std::mem::take(warnings),
+                    metrics: Some(engine.metrics()),
+                };
+            }
+        };
+        metrics = Some(engine.metrics());
+        let mut g_summary = summarize_batch_results(None, None, None, None, raw_results);
+        if args.cog || args.overviews {
+            for item in &mut g_summary.results {
+                if item.ok && item.report.is_some() {
+                    match apply_cog_or_overviews(
+                        &item.out_path,
+                        base_opts.compression,
+                        base_opts.bigtiff,
+                        args.cog,
+                        args.overviews,
+                    )
+                    .await
+                    {
+                        Ok(c) => item.cog = c,
+                        Err(e) => warnings.push(format!(
+                            "COG/overviews failed for '{}': {}",
+                            item.out_path.display(),
+                            e.message
+                        )),
+                    }
+                }
             }
         }
-        Err(e) => CommandExecution {
-            result: Err(e),
-            warnings: std::mem::take(warnings),
-            metrics,
-        },
+        for (orig_idx, item) in google_indices.into_iter().zip(g_summary.results) {
+            ordered[orig_idx] = Some(item);
+        }
+    }
+
+    if !wayback_tasks.is_empty() {
+        let wb_results = match run_wayback_tif_tasks(
+            global,
+            args,
+            wayback_tasks,
+            effective_job_dir.as_deref(),
+            warnings,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return fail_early(e, warnings),
+        };
+        for (orig_idx, item) in wayback_indices.into_iter().zip(wb_results) {
+            ordered[orig_idx] = Some(item);
+        }
+    }
+
+    let results: Vec<crate::output::CliBatchTaskResult> = ordered.into_iter().flatten().collect();
+    let succeeded = results.iter().filter(|r| r.ok).count();
+    let failed = results.len().saturating_sub(succeeded);
+    let (failed_jsonl, failed_csv) = match effective_job_dir.as_ref() {
+        Some(dir) => {
+            if let Ok(led) = JobLedger::open(dir) {
+                match led.write_failure_reports() {
+                    Ok((j, c)) => (Some(j), Some(c)),
+                    Err(_) => (None, None),
+                }
+            } else {
+                (None, None)
+            }
+        }
+        None => (None, None),
+    };
+
+    let stac_collection_path = if let Some(ref stac_dir) = args.out_stac {
+        let stac_items: Vec<gehi_core::export::StacItemInput> = results
+            .iter()
+            .filter_map(|item| {
+                if let Some(ref rep) = item.report {
+                    Some(gehi_core::export::StacItemInput::from_download_report(
+                        &item.id,
+                        rep,
+                        item.cog.is_some() && args.cog,
+                    ))
+                } else {
+                    item.wayback_report.as_ref().map(|wrep| {
+                        gehi_core::export::StacItemInput::from_wayback_report(
+                            &item.id,
+                            wrep,
+                            item.cog.is_some() && args.cog,
+                        )
+                    })
+                }
+            })
+            .collect();
+        match gehi_core::export::write_stac_collection(
+            "gehi-batch",
+            "GEHi Dual-Source Batch Collection",
+            "STAC 1.0.0 collection generated by gehi batch",
+            &stac_items,
+            stac_dir,
+            args.overwrite,
+        ) {
+            Ok(rep) => Some(rep.collection_path),
+            Err(e) => {
+                warnings.push(format!("STAC collection export failed: {}", e.message));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    if failed > 0 {
+        warnings.push(format!(
+            "{}/{} mixed dual-source batch tasks failed; inspect data.results for per-task errors.",
+            failed,
+            results.len()
+        ));
+    }
+
+    CommandExecution {
+        result: Ok(CommandOutput::Batch(crate::output::MultiDownloadOutput {
+            out_dir: out_dir_opt,
+            job_dir: effective_job_dir,
+            failed_tasks_jsonl: failed_jsonl,
+            failed_tasks_csv: failed_csv,
+            stac_collection_path,
+            total: results.len(),
+            succeeded,
+            failed,
+            results,
+        })),
+        warnings: std::mem::take(warnings),
+        metrics,
     }
 }

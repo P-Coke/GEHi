@@ -28,7 +28,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use tempfile::NamedTempFile;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinSet;
 
@@ -838,6 +837,12 @@ impl GehiEngine {
         let mut final_bounds = grid.bounds();
         let mut final_bytes = write_report.bytes_written;
         let mut world_file_path = write_report.world_file_path;
+        let mut effective_compression = if use_jpeg_passthrough {
+            "jpeg_passthrough".to_owned()
+        } else {
+            opts.compression.as_str().to_owned()
+        };
+        let mut grid_snapped_to_tiles = use_jpeg_passthrough;
 
         if let Some(ref target_crs) = opts.target_crs {
             let trimmed = target_crs.trim();
@@ -891,6 +896,8 @@ impl GehiEngine {
                 final_bytes = std::fs::metadata(out_path)
                     .map(|m| m.len())
                     .unwrap_or(final_bytes);
+                effective_compression = "deflate".to_owned();
+                grid_snapped_to_tiles = false;
             }
         }
 
@@ -953,6 +960,8 @@ impl GehiEngine {
             exact_date_ratio,
             actual_date_counts,
             providers: used_providers,
+            effective_compression: effective_compression.clone(),
+            grid_snapped_to_tiles,
         };
 
         let provenance_path = if opts.write_provenance || opts.provenance_path.is_some() {
@@ -1001,6 +1010,8 @@ impl GehiEngine {
             provenance_path,
             provenance,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            effective_compression,
+            grid_snapped_to_tiles,
         })
     }
 
@@ -1267,42 +1278,5 @@ pub(crate) fn write_json_atomic<T: Serialize>(
     value: &T,
     overwrite: bool,
 ) -> Result<()> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            std::fs::create_dir_all(p)?;
-            p.to_path_buf()
-        }
-        _ => PathBuf::from("."),
-    };
-    let payload = serde_json::to_vec_pretty(value)
-        .map_err(|e| GehiError::io(format!("Failed to serialize JSON report: {e}")))?;
-
-    let mut tmp = NamedTempFile::new_in(&parent)?;
-    std::io::Write::write_all(&mut tmp, &payload)?;
-    tmp.as_file().sync_all()?;
-    if overwrite {
-        tmp.persist(path).map_err(|e| {
-            GehiError::io(format!(
-                "Failed to persist JSON file '{}': {}",
-                path.display(),
-                e.error
-            ))
-        })?;
-    } else {
-        tmp.persist_noclobber(path).map_err(|e| {
-            if e.error.kind() == std::io::ErrorKind::AlreadyExists {
-                GehiError::invalid_input(format!(
-                    "Refusing to overwrite existing JSON file '{}'",
-                    path.display()
-                ))
-            } else {
-                GehiError::io(format!(
-                    "Failed to persist JSON file '{}': {}",
-                    path.display(),
-                    e.error
-                ))
-            }
-        })?;
-    }
-    Ok(())
+    crate::fs_util::write_json_atomic(path, value, overwrite)
 }

@@ -13,6 +13,7 @@ use crate::engine::config::{DownloadOptions, ImagerySource};
 use crate::engine::resolve::{date_in_range, signed_days_diff, validate_fallback_levels};
 use crate::engine::types::{BatchDownloadTask, FeatureSpec};
 use crate::error::{GehiError, Result};
+use crate::fs_util::{ensure_parent_dir, sanitize_filename_component};
 use crate::tile::{KeyholeTile, PackedDate};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -103,7 +104,7 @@ impl CatalogReport {
     /// `feature_id,source,date,year,month,provider_id,provider_name,coverage_ratio,exact_tiles,total_tiles,zoom,select`
     pub fn write_catalog_csv(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
         let path = path.as_ref();
-        let parent = parent_dir_ensured(path)?;
+        let parent = ensure_parent_dir(path)?;
         let tmp = NamedTempFile::new_in(&parent)?;
         {
             let mut wtr = csv::Writer::from_writer(tmp.as_file());
@@ -158,7 +159,7 @@ impl CatalogReport {
     /// cells = `YYYY-MM-DD (cov%)` for the best coverage date in that year (empty if none).
     pub fn write_coverage_matrix_csv(&self, path: impl AsRef<Path>) -> Result<PathBuf> {
         let path = path.as_ref();
-        let parent = parent_dir_ensured(path)?;
+        let parent = ensure_parent_dir(path)?;
 
         let mut years: BTreeSet<u16> = BTreeSet::new();
         let mut best_by_cell: HashMap<(&str, u16), &CatalogEntry> = HashMap::new();
@@ -221,6 +222,39 @@ impl CatalogReport {
         })?;
         Ok(path.to_path_buf())
     }
+
+    /// Merges another [`CatalogReport`] (for example, an Esri Wayback catalog) into `self`,
+    /// promoting `self.source` to [`ImagerySource::All`] when sources differ.
+    pub fn merge(&mut self, other: CatalogReport) {
+        if self.source != other.source {
+            self.source = ImagerySource::All;
+        }
+        self.total_tiles_unique = self.total_tiles_unique.max(other.total_tiles_unique);
+        self.qp_requests_http = self.qp_requests_http.saturating_add(other.qp_requests_http);
+        self.qp_cache_hits = self.qp_cache_hits.saturating_add(other.qp_cache_hits);
+
+        let mut summary_idx: HashMap<String, usize> = self
+            .features
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.feature_id.clone(), i))
+            .collect();
+        for f in other.features {
+            if let Some(&idx) = summary_idx.get(&f.feature_id) {
+                let s = &mut self.features[idx];
+                s.total_tiles = s.total_tiles.max(f.total_tiles);
+                s.dates_available = s.dates_available.saturating_add(f.dates_available);
+                if f.best_coverage_ratio > s.best_coverage_ratio {
+                    s.best_coverage_ratio = f.best_coverage_ratio;
+                }
+            } else {
+                summary_idx.insert(f.feature_id.clone(), self.features.len());
+                self.features.push(f);
+            }
+        }
+        self.feature_count = self.features.len();
+        self.entries.extend(other.entries);
+    }
 }
 
 /// Strategy for picking date(s) within a date window or year.
@@ -261,6 +295,12 @@ pub enum SelectionRule {
         season_to: Option<(u8, u8)>,
         #[serde(default)]
         pick: WindowPick,
+        #[serde(default)]
+        min_coverage: f64,
+    },
+    /// Select up to the `n` most recent dates meeting `min_coverage`, ordered newest-first.
+    LatestN {
+        n: usize,
         #[serde(default)]
         min_coverage: f64,
     },
@@ -432,7 +472,11 @@ impl GehiEngine {
 
                 entries.push(CatalogEntry {
                     feature_id: feat.id.clone(),
-                    source: opts.source,
+                    source: if opts.source == ImagerySource::All {
+                        ImagerySource::GoogleEarth
+                    } else {
+                        opts.source
+                    },
                     date: packed_date.to_iso(),
                     packed_date,
                     year: packed_date.year() as u16,
@@ -470,7 +514,10 @@ impl GehiEngine {
 
 /// Compiles a [`CatalogReport`] + declarative [`FeatureSelectionRule`]s into concrete [`BatchDownloadTask`]s.
 ///
-/// Output paths follow `<out_dir>/<safe_feature_id>_<YYYY-MM-DD>_z<zoom>.tif`.
+/// For dual-source catalogs (`source = ImagerySource::All`), prefers [`ImagerySource::GoogleEarth`]
+/// and automatically falls back to [`ImagerySource::EsriWayback`] when the preferred source has no
+/// matching imagery in a feature/window. Output paths follow
+/// `<out_dir>/<safe_feature_id>_<YYYY-MM-DD>_z<zoom>.tif`.
 pub fn compile_selection(
     catalog: &CatalogReport,
     features: &[FeatureSpec],
@@ -478,9 +525,39 @@ pub fn compile_selection(
     out_dir: impl AsRef<Path>,
     base_options: &DownloadOptions,
 ) -> Result<Vec<BatchDownloadTask>> {
+    let default_preferred = if catalog.source == ImagerySource::EsriWayback {
+        ImagerySource::EsriWayback
+    } else {
+        ImagerySource::GoogleEarth
+    };
+    compile_selection_with_preferred_source(
+        catalog,
+        features,
+        rules,
+        out_dir,
+        base_options,
+        default_preferred,
+    )
+}
+
+/// Like [`compile_selection`], allowing the caller to specify which [`ImagerySource`] takes
+/// priority when compiling a dual-source (`ImagerySource::All`) catalog.
+pub fn compile_selection_with_preferred_source(
+    catalog: &CatalogReport,
+    features: &[FeatureSpec],
+    rules: &[FeatureSelectionRule],
+    out_dir: impl AsRef<Path>,
+    base_options: &DownloadOptions,
+    preferred_source: ImagerySource,
+) -> Result<Vec<BatchDownloadTask>> {
     let out_dir = out_dir.as_ref();
     let feature_map: HashMap<&str, &FeatureSpec> =
         features.iter().map(|f| (f.id.as_str(), f)).collect();
+    let concrete_pref = if preferred_source == ImagerySource::EsriWayback {
+        ImagerySource::EsriWayback
+    } else {
+        ImagerySource::GoogleEarth
+    };
 
     // Group catalog entries by feature_id.
     let mut entries_by_feat: HashMap<&str, Vec<&CatalogEntry>> = HashMap::new();
@@ -491,7 +568,23 @@ pub fn compile_selection(
             .push(entry);
     }
 
-    let mut selected_pairs: BTreeSet<(String, PackedDate)> = BTreeSet::new();
+    // Map (feature_id, date) -> resolved ImagerySource (preferring `concrete_pref` on collisions).
+    let mut selected_map: BTreeMap<(String, PackedDate), ImagerySource> = BTreeMap::new();
+    let mut record_pick = |fid: &str, date: PackedDate, src: ImagerySource| {
+        let concrete = if src == ImagerySource::EsriWayback {
+            ImagerySource::EsriWayback
+        } else {
+            ImagerySource::GoogleEarth
+        };
+        selected_map
+            .entry((fid.to_owned(), date))
+            .and_modify(|cur| {
+                if concrete == concrete_pref {
+                    *cur = concrete;
+                }
+            })
+            .or_insert(concrete);
+    };
 
     for fsr in rules {
         let target_feature_ids: Vec<&str> = match &fsr.feature_id {
@@ -504,11 +597,24 @@ pub fn compile_selection(
                 .get(fid)
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
+            let (pref_entries, fb_entries): (Vec<&CatalogEntry>, Vec<&CatalogEntry>) = feat_entries
+                .iter()
+                .copied()
+                .partition(|e| e.source == concrete_pref);
+            let is_dual = !pref_entries.is_empty() && !fb_entries.is_empty()
+                || catalog.source == ImagerySource::All;
 
             match &fsr.rule {
                 SelectionRule::ExactDates(dates) => {
                     for &d in dates {
-                        selected_pairs.insert((fid.to_owned(), d));
+                        let chosen_src = if pref_entries.iter().any(|e| e.packed_date == d) {
+                            concrete_pref
+                        } else if let Some(fb) = fb_entries.iter().find(|e| e.packed_date == d) {
+                            fb.source
+                        } else {
+                            concrete_pref
+                        };
+                        record_pick(fid, d, chosen_src);
                     }
                 }
                 SelectionRule::DateWindow {
@@ -517,17 +623,35 @@ pub fn compile_selection(
                     pick,
                     min_coverage,
                 } => {
-                    let window_entries: Vec<&CatalogEntry> = feat_entries
-                        .iter()
-                        .copied()
-                        .filter(|e| {
-                            e.packed_date >= *from
-                                && e.packed_date <= *to
-                                && e.coverage_ratio >= *min_coverage
-                        })
-                        .collect();
-                    for picked in apply_window_pick(&window_entries, *pick) {
-                        selected_pairs.insert((fid.to_owned(), picked.packed_date));
+                    fn filter_win<'a>(
+                        pool: &[&'a CatalogEntry],
+                        from: PackedDate,
+                        to: PackedDate,
+                        min_coverage: f64,
+                    ) -> Vec<&'a CatalogEntry> {
+                        pool.iter()
+                            .copied()
+                            .filter(|e| {
+                                e.packed_date >= from
+                                    && e.packed_date <= to
+                                    && e.coverage_ratio >= min_coverage
+                            })
+                            .collect()
+                    }
+                    let picked = if is_dual {
+                        let p = filter_win(&pref_entries, *from, *to, *min_coverage);
+                        if !p.is_empty() {
+                            apply_window_pick(&p, *pick)
+                        } else {
+                            let fb = filter_win(&fb_entries, *from, *to, *min_coverage);
+                            apply_window_pick(&fb, *pick)
+                        }
+                    } else {
+                        let all = filter_win(feat_entries, *from, *to, *min_coverage);
+                        apply_window_pick(&all, *pick)
+                    };
+                    for e in picked {
+                        record_pick(fid, e.packed_date, e.source);
                     }
                 }
                 SelectionRule::Yearly {
@@ -538,18 +662,111 @@ pub fn compile_selection(
                     pick,
                     min_coverage,
                 } => {
-                    for year in *from_year..=*to_year {
-                        let year_entries: Vec<&CatalogEntry> = feat_entries
-                            .iter()
+                    fn filter_yr<'a>(
+                        pool: &[&'a CatalogEntry],
+                        year: u16,
+                        season_from: Option<(u8, u8)>,
+                        season_to: Option<(u8, u8)>,
+                        min_coverage: f64,
+                    ) -> Vec<&'a CatalogEntry> {
+                        pool.iter()
                             .copied()
                             .filter(|e| {
                                 e.year == year
-                                    && e.coverage_ratio >= *min_coverage
-                                    && matches_season(e.packed_date, *season_from, *season_to)
+                                    && e.coverage_ratio >= min_coverage
+                                    && matches_season(e.packed_date, season_from, season_to)
+                            })
+                            .collect()
+                    }
+                    for year in *from_year..=*to_year {
+                        let picked = if is_dual {
+                            let p = filter_yr(
+                                &pref_entries,
+                                year,
+                                *season_from,
+                                *season_to,
+                                *min_coverage,
+                            );
+                            if !p.is_empty() {
+                                apply_window_pick(&p, *pick)
+                            } else {
+                                let fb = filter_yr(
+                                    &fb_entries,
+                                    year,
+                                    *season_from,
+                                    *season_to,
+                                    *min_coverage,
+                                );
+                                apply_window_pick(&fb, *pick)
+                            }
+                        } else {
+                            let all = filter_yr(
+                                feat_entries,
+                                year,
+                                *season_from,
+                                *season_to,
+                                *min_coverage,
+                            );
+                            apply_window_pick(&all, *pick)
+                        };
+                        for e in picked {
+                            record_pick(fid, e.packed_date, e.source);
+                        }
+                    }
+                }
+                SelectionRule::LatestN { n, min_coverage } => {
+                    if *n == 0 {
+                        continue;
+                    }
+                    fn pick_latest<'a>(
+                        pool: &[&'a CatalogEntry],
+                        already: &HashSet<PackedDate>,
+                        limit: usize,
+                        min_coverage: f64,
+                    ) -> Vec<&'a CatalogEntry> {
+                        let mut sorted: Vec<&'a CatalogEntry> = pool
+                            .iter()
+                            .copied()
+                            .filter(|e| {
+                                e.coverage_ratio >= min_coverage
+                                    && !already.contains(&e.packed_date)
                             })
                             .collect();
-                        for picked in apply_window_pick(&year_entries, *pick) {
-                            selected_pairs.insert((fid.to_owned(), picked.packed_date));
+                        sorted.sort_by(|a, b| {
+                            b.packed_date
+                                .cmp(&a.packed_date)
+                                .then_with(|| b.coverage_ratio.total_cmp(&a.coverage_ratio))
+                        });
+                        let mut out = Vec::with_capacity(limit);
+                        let mut seen_d = HashSet::new();
+                        for e in sorted {
+                            if seen_d.insert(e.packed_date) {
+                                out.push(e);
+                                if out.len() >= limit {
+                                    break;
+                                }
+                            }
+                        }
+                        out
+                    }
+
+                    if is_dual {
+                        let mut taken_dates = HashSet::new();
+                        let primary = pick_latest(&pref_entries, &taken_dates, *n, *min_coverage);
+                        for e in &primary {
+                            taken_dates.insert(e.packed_date);
+                            record_pick(fid, e.packed_date, e.source);
+                        }
+                        if primary.len() < *n {
+                            let rem = *n - primary.len();
+                            for e in pick_latest(&fb_entries, &taken_dates, rem, *min_coverage) {
+                                record_pick(fid, e.packed_date, e.source);
+                            }
+                        }
+                    } else {
+                        let empty = HashSet::new();
+                        for e in pick_latest(feat_entries, &empty, *n, *min_coverage) {
+                            record_pick(fid, e.packed_date, e.source);
                         }
                     }
                 }
@@ -557,14 +774,14 @@ pub fn compile_selection(
         }
     }
 
-    let mut tasks = Vec::with_capacity(selected_pairs.len());
-    for (fid, date) in selected_pairs {
+    let mut tasks = Vec::with_capacity(selected_map.len());
+    for ((fid, date), source) in selected_map {
         let feat = feature_map.get(fid.as_str()).ok_or_else(|| {
             GehiError::invalid_input(format!("Selection referenced unknown feature_id '{fid}'"))
         })?;
         let mut opts = base_options.clone();
         opts.target_date = Some(date);
-        let safe_id = sanitize_filename_component(&fid);
+        let safe_id = sanitize_filename_component(&fid, "feature");
         let date_iso = date.to_iso();
         let out_path = out_dir.join(format!("{safe_id}_{date_iso}_z{}.tif", catalog.zoom));
         tasks.push(BatchDownloadTask {
@@ -573,6 +790,7 @@ pub fn compile_selection(
             zoom: catalog.zoom,
             out_path,
             options: opts,
+            source,
         });
     }
 
@@ -602,6 +820,8 @@ pub fn compile_from_catalog_csv(
     #[derive(Deserialize)]
     struct CsvRow {
         feature_id: String,
+        #[serde(default)]
+        source: Option<String>,
         date: String,
         zoom: u8,
         select: String,
@@ -637,9 +857,19 @@ pub fn compile_from_catalog_csv(
             ))
         })?;
 
+        let source = match row
+            .source
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("wayback" | "esri" | "esri_wayback") => ImagerySource::EsriWayback,
+            _ => ImagerySource::GoogleEarth,
+        };
+
         let mut opts = base_options.clone();
         opts.target_date = Some(date);
-        let safe_id = sanitize_filename_component(&row.feature_id);
+        let safe_id = sanitize_filename_component(&row.feature_id, "feature");
         let date_iso = date.to_iso();
         let out_path = out_dir.join(format!("{safe_id}_{date_iso}_z{}.tif", row.zoom));
         tasks.push(BatchDownloadTask {
@@ -648,6 +878,7 @@ pub fn compile_from_catalog_csv(
             zoom: row.zoom,
             out_path,
             options: opts,
+            source,
         });
     }
 
@@ -752,32 +983,4 @@ fn provider_allowed(
         return false;
     }
     true
-}
-
-fn sanitize_filename_component(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "feature".to_owned()
-    } else {
-        cleaned
-    }
-}
-
-fn parent_dir_ensured(path: &Path) -> Result<PathBuf> {
-    match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            std::fs::create_dir_all(p)?;
-            Ok(p.to_path_buf())
-        }
-        _ => Ok(PathBuf::from(".")),
-    }
 }

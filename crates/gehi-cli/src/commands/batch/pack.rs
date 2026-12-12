@@ -185,6 +185,7 @@ pub(super) async fn exec_batch_gpkg(
                             job_dir,
                             failed_tasks_jsonl: failed_jsonl,
                             failed_tasks_csv: failed_csv,
+                            stac_collection_path: None,
                             total: results.len(),
                             succeeded,
                             failed,
@@ -401,6 +402,7 @@ pub(super) async fn exec_batch_gpkg(
                     job_dir,
                     failed_tasks_jsonl: failed_jsonl,
                     failed_tasks_csv: failed_csv,
+                    stac_collection_path: None,
                     total: results.len(),
                     succeeded,
                     failed,
@@ -509,6 +511,7 @@ pub(super) async fn exec_batch_mbtiles(
                             job_dir,
                             failed_tasks_jsonl: failed_jsonl,
                             failed_tasks_csv: failed_csv,
+                            stac_collection_path: None,
                             total: results.len(),
                             succeeded,
                             failed,
@@ -716,6 +719,7 @@ pub(super) async fn exec_batch_mbtiles(
                     job_dir,
                     failed_tasks_jsonl: failed_jsonl,
                     failed_tasks_csv: failed_csv,
+                    stac_collection_path: None,
                     total: results.len(),
                     succeeded,
                     failed,
@@ -729,48 +733,32 @@ pub(super) async fn exec_batch_mbtiles(
     }
 }
 
-pub(super) async fn exec_batch_wayback_tif(
+/// Executes a slice of Esri Wayback GeoTIFF batch tasks with cross-task tile deduplication,
+/// bounded concurrency, and optional persistent `JobLedger` resume support.
+pub(super) async fn run_wayback_tif_tasks(
     global: &GlobalArgs,
     args: &BatchArgs,
     tasks: Vec<BatchDownloadTask>,
-    out_dir_opt: Option<PathBuf>,
-    job_dir: Option<PathBuf>,
+    job_dir: Option<&Path>,
     warnings: &mut Vec<String>,
-) -> CommandExecution {
-    let mut ledger = match job_dir.as_ref() {
-        Some(dir) => match JobLedger::open(dir) {
-            Ok(l) => Some(l),
-            Err(e) => return fail_early(e, warnings),
-        },
+) -> Result<Vec<CliBatchTaskResult>> {
+    let mut ledger = match job_dir {
+        Some(dir) => Some(JobLedger::open(dir)?),
         None => None,
     };
 
-    let cfg = match build_engine_config(global, warnings, None, args.max_raster_mb) {
-        Ok(c) => c,
-        Err(e) => return fail_early(e, warnings),
-    };
-    let client = match build_wayback_client(&cfg) {
-        Ok(c) => c,
-        Err(e) => return fail_early(e, warnings),
-    };
-    let releases = match client.fetch_releases(false).await {
-        Ok(r) => r,
-        Err(e) => return fail_early(e, warnings),
-    };
+    let cfg = build_engine_config(global, warnings, None, args.max_raster_mb)?;
+    let mut results: Vec<Option<CliBatchTaskResult>> = vec![None; tasks.len()];
+    let mut pending_tasks: Vec<(usize, BatchDownloadTask)> = Vec::new();
 
-    let mut results = Vec::with_capacity(tasks.len());
-    let mut succeeded = 0usize;
-    let mut failed = 0usize;
-
-    for task in tasks {
+    for (idx, task) in tasks.into_iter().enumerate() {
         if let Some(ref led) = ledger
             && let Some(prev) = led.get(&task.id)
         {
             if prev.status == TaskLedgerStatus::Done
                 && std::fs::metadata(&task.out_path).is_ok_and(|m| m.len() > 0)
             {
-                succeeded += 1;
-                results.push(CliBatchTaskResult {
+                results[idx] = Some(CliBatchTaskResult {
                     id: task.id,
                     ok: true,
                     out_path: task.out_path,
@@ -792,8 +780,7 @@ pub(super) async fn exec_batch_wayback_tif(
                         .clone()
                         .unwrap_or_else(|| "Skipped non-retryable failed task".to_owned()),
                 );
-                failed += 1;
-                results.push(CliBatchTaskResult {
+                results[idx] = Some(CliBatchTaskResult {
                     id: task.id,
                     ok: false,
                     out_path: task.out_path,
@@ -807,66 +794,42 @@ pub(super) async fn exec_batch_wayback_tif(
                 continue;
             }
         }
+        pending_tasks.push((idx, task));
+    }
 
-        let outcome = match select_wayback_release(
+    // All tasks satisfied by ledger -> skip Wayback client & network completely!
+    if pending_tasks.is_empty() {
+        return Ok(results.into_iter().flatten().collect());
+    }
+
+    let client = Arc::new(build_wayback_client(&cfg)?);
+    let releases = Arc::new(client.fetch_releases(false).await?);
+
+    let mut runnable: Vec<(
+        usize,
+        BatchDownloadTask,
+        gehi_core::provider::WaybackRelease,
+    )> = Vec::new();
+    let mut prefetch_reqs: Vec<(
+        gehi_core::provider::WaybackRelease,
+        gehi_core::provider::WaybackTile,
+    )> = Vec::new();
+
+    for (idx, task) in pending_tasks {
+        match select_wayback_release(
             &releases,
             task.options.target_date,
             task.options.match_policy,
             task.options.max_date_diff_days,
         ) {
             Ok(rel) => {
-                client
-                    .download_geotiff(
-                        &task.aoi,
-                        task.zoom.min(WAYBACK_MAX_ZOOM),
-                        rel,
-                        &task.out_path,
-                        task.options.compression,
-                        task.options.alpha,
-                        task.options.clip_to_aoi,
-                        task.options.overwrite,
-                    )
-                    .await
-            }
-            Err(e) => Err(e),
-        };
-
-        match outcome {
-            Ok(wrep) => {
-                let cog = apply_cog_or_overviews(
-                    &wrep.path,
-                    task.options.compression,
-                    task.options.bigtiff,
-                    args.cog,
-                    args.overviews,
-                )
-                .await
-                .ok()
-                .flatten();
-                if let Some(ref mut led) = ledger {
-                    let _ = led.record(JobLedgerEntry {
-                        task_id: task.id.clone(),
-                        status: TaskLedgerStatus::Done,
-                        out_path: task.out_path.clone(),
-                        error_code: None,
-                        error_message: None,
-                        retryable: false,
-                        provenance: None,
-                        updated_at_utc: String::new(),
-                    });
+                let z = task.zoom.min(WAYBACK_MAX_ZOOM);
+                if let Ok(tiles) = gehi_core::provider::aoi_to_xyz_tiles(&task.aoi, z) {
+                    for tile in tiles {
+                        prefetch_reqs.push((rel.clone(), tile));
+                    }
                 }
-                succeeded += 1;
-                results.push(CliBatchTaskResult {
-                    id: task.id,
-                    ok: true,
-                    out_path: task.out_path,
-                    report: None,
-                    wayback_report: Some(wrep),
-                    gpkg_report: None,
-                    mbtiles_report: None,
-                    cog,
-                    error: None,
-                });
+                runnable.push((idx, task, rel.clone()));
             }
             Err(e) => {
                 if let Some(ref mut led) = ledger {
@@ -881,8 +844,7 @@ pub(super) async fn exec_batch_wayback_tif(
                         updated_at_utc: String::new(),
                     });
                 }
-                failed += 1;
-                results.push(CliBatchTaskResult {
+                results[idx] = Some(CliBatchTaskResult {
                     id: task.id,
                     ok: false,
                     out_path: task.out_path,
@@ -897,12 +859,200 @@ pub(super) async fn exec_batch_wayback_tif(
         }
     }
 
-    let (failed_jsonl, failed_csv) = match ledger.as_ref() {
-        Some(led) => match led.write_failure_reports() {
+    if !runnable.is_empty() {
+        let prefetched = Arc::new(client.fetch_unique_tiles_map(&prefetch_reqs, true).await?);
+
+        type WaybackTifOutcome = Result<(
+            gehi_core::provider::WaybackDownloadReport,
+            Option<gehi_core::export::CogReport>,
+        )>;
+        let max_conc = args.max_active_tasks.clamp(1, 32);
+        let mut js: tokio::task::JoinSet<(usize, String, PathBuf, WaybackTifOutcome)> =
+            tokio::task::JoinSet::new();
+        let mut iter = runnable.into_iter();
+        let gdalwarp_bin = cfg.gdalwarp_bin.clone();
+        let default_max_raster = cfg.max_raster_bytes;
+        let want_cog = args.cog;
+        let want_ov = args.overviews;
+
+        let spawn_one = |js: &mut tokio::task::JoinSet<_>,
+                         idx: usize,
+                         task: BatchDownloadTask,
+                         rel: gehi_core::provider::WaybackRelease| {
+            let client = Arc::clone(&client);
+            let prefetched = Arc::clone(&prefetched);
+            let gdalwarp_bin = gdalwarp_bin.clone();
+            js.spawn(async move {
+                let wb_opts = gehi_core::provider::WaybackDownloadOptions {
+                    compression: task.options.compression,
+                    jpeg_passthrough: task.options.jpeg_passthrough && !want_cog && !want_ov,
+                    alpha: task.options.alpha,
+                    clip_aoi: task.options.clip_to_aoi,
+                    bigtiff: task.options.bigtiff,
+                    world_file: task.options.world_file,
+                    preview_png: task.options.preview_png.clone(),
+                    preview_max_edge: task.options.preview_max_edge,
+                    write_provenance: task.options.write_provenance,
+                    provenance_path: task.options.provenance_path.clone(),
+                    target_crs: task.options.target_crs.clone(),
+                    gdalwarp_bin,
+                    max_raster_bytes: task.options.max_raster_bytes.unwrap_or(default_max_raster),
+                    overwrite: task.options.overwrite,
+                };
+                let res = match client
+                    .download_geotiff_with_prefetched(
+                        &task.aoi,
+                        task.zoom.min(WAYBACK_MAX_ZOOM),
+                        &rel,
+                        &task.out_path,
+                        &wb_opts,
+                        Some(&prefetched),
+                    )
+                    .await
+                {
+                    Ok(wrep) => {
+                        let cog = apply_cog_or_overviews(
+                            &wrep.path,
+                            task.options.compression,
+                            task.options.bigtiff,
+                            want_cog,
+                            want_ov,
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                        Ok((wrep, cog))
+                    }
+                    Err(e) => Err(e),
+                };
+                (idx, task.id, task.out_path, res)
+            });
+        };
+
+        for _ in 0..max_conc {
+            if let Some((idx, task, rel)) = iter.next() {
+                spawn_one(&mut js, idx, task, rel);
+            }
+        }
+
+        while let Some(joined) = js.join_next().await {
+            if let Some((idx, task, rel)) = iter.next() {
+                spawn_one(&mut js, idx, task, rel);
+            }
+            let Ok((idx, task_id, out_path, outcome)) = joined else {
+                continue;
+            };
+            match outcome {
+                Ok((wrep, cog)) => {
+                    if let Some(ref mut led) = ledger {
+                        let _ = led.record(JobLedgerEntry {
+                            task_id: task_id.clone(),
+                            status: TaskLedgerStatus::Done,
+                            out_path: out_path.clone(),
+                            error_code: None,
+                            error_message: None,
+                            retryable: false,
+                            provenance: None,
+                            updated_at_utc: String::new(),
+                        });
+                    }
+                    results[idx] = Some(CliBatchTaskResult {
+                        id: task_id,
+                        ok: true,
+                        out_path,
+                        report: None,
+                        wayback_report: Some(wrep),
+                        gpkg_report: None,
+                        mbtiles_report: None,
+                        cog,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    if let Some(ref mut led) = ledger {
+                        let _ = led.record(JobLedgerEntry {
+                            task_id: task_id.clone(),
+                            status: TaskLedgerStatus::Failed,
+                            out_path: out_path.clone(),
+                            error_code: Some(e.code),
+                            error_message: Some(e.message.clone()),
+                            retryable: e.retryable,
+                            provenance: None,
+                            updated_at_utc: String::new(),
+                        });
+                    }
+                    results[idx] = Some(CliBatchTaskResult {
+                        id: task_id,
+                        ok: false,
+                        out_path,
+                        report: None,
+                        wayback_report: None,
+                        gpkg_report: None,
+                        mbtiles_report: None,
+                        cog: None,
+                        error: Some(ErrorEnvelope::from(&e)),
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(results.into_iter().flatten().collect())
+}
+
+pub(super) async fn exec_batch_wayback_tif(
+    global: &GlobalArgs,
+    args: &BatchArgs,
+    tasks: Vec<BatchDownloadTask>,
+    out_dir_opt: Option<PathBuf>,
+    job_dir: Option<PathBuf>,
+    warnings: &mut Vec<String>,
+) -> CommandExecution {
+    let results =
+        match run_wayback_tif_tasks(global, args, tasks, job_dir.as_deref(), warnings).await {
+            Ok(r) => r,
+            Err(e) => return fail_early(e, warnings),
+        };
+    let succeeded = results.iter().filter(|r| r.ok).count();
+    let failed = results.len().saturating_sub(succeeded);
+
+    let (failed_jsonl, failed_csv) = match job_dir.as_ref() {
+        Some(dir) => match JobLedger::open(dir).and_then(|l| l.write_failure_reports()) {
             Ok((j, c)) => (Some(j), Some(c)),
             Err(_) => (None, None),
         },
         None => (None, None),
+    };
+
+    let stac_collection_path = if let Some(ref stac_dir) = args.out_stac {
+        let stac_items: Vec<gehi_core::export::StacItemInput> = results
+            .iter()
+            .filter_map(|item| {
+                item.wayback_report.as_ref().map(|wrep| {
+                    gehi_core::export::StacItemInput::from_wayback_report(
+                        &item.id,
+                        wrep,
+                        item.cog.is_some() && args.cog,
+                    )
+                })
+            })
+            .collect();
+        match gehi_core::export::write_stac_collection(
+            "gehi-wayback-batch",
+            "GEHi Wayback Batch Collection",
+            "STAC 1.0.0 collection generated by gehi batch --source wayback",
+            &stac_items,
+            stac_dir,
+            args.overwrite,
+        ) {
+            Ok(rep) => Some(rep.collection_path),
+            Err(e) => {
+                warnings.push(format!("STAC collection export failed: {}", e.message));
+                None
+            }
+        }
+    } else {
+        None
     };
 
     CommandExecution {
@@ -911,6 +1061,7 @@ pub(super) async fn exec_batch_wayback_tif(
             job_dir,
             failed_tasks_jsonl: failed_jsonl,
             failed_tasks_csv: failed_csv,
+            stac_collection_path,
             total: results.len(),
             succeeded,
             failed,

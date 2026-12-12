@@ -3,7 +3,8 @@ mod sidecar;
 mod writer;
 
 pub use gdal::{
-    GeoTiffMetadata, discover_gdalwarp, inspect_geotiff_metadata, reproject_with_gdalwarp,
+    GeoTiffMetadata, bounds_from_geotransform, discover_gdalwarp, inspect_geotiff_metadata,
+    reproject_with_gdalwarp,
 };
 pub use sidecar::{
     write_preview_png, write_preview_png_with_overwrite, write_world_file,
@@ -57,6 +58,19 @@ pub enum Compression {
         quality: u8,
     },
     None,
+}
+
+impl Compression {
+    /// Canonical lowercase label matching CLI/Python compression names.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Deflate => "deflate",
+            Self::Zstd => "zstd",
+            Self::Lzw => "lzw",
+            Self::Jpeg { .. } => "jpeg",
+            Self::None => "none",
+        }
+    }
 }
 
 /// BigTIFF output selection policy.

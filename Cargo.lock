@@ -828,7 +828,7 @@ dependencies = [
 
 [[package]]
 name = "gehi-cli"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "clap",
  "gehi-core",
@@ -843,7 +843,7 @@ dependencies = [
 
 [[package]]
 name = "gehi-core"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "bytes",
  "chrono",
@@ -879,7 +879,7 @@ dependencies = [
 
 [[package]]
 name = "gehi-py"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "gehi-core",
  "geo-types",

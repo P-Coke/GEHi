@@ -28,6 +28,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
             bin_name: gehi
             archive: tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            bin_name: gehi
+            archive: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             bin_name: gehi
@@ -43,7 +47,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libclang-dev nasm perl
+          DEPS="cmake ninja-build clang libclang-dev perl"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            DEPS="$DEPS nasm"
+          fi
+          sudo apt-get install -y $DEPS
 
       - name: Install native build dependencies (macOS)
         if: runner.os == 'macOS'
@@ -102,6 +110,9 @@ jobs:
           - os: ubuntu-latest
             target: x86_64
             manylinux: "2_28"
+          - os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: "2_28"
           - os: macos-latest
             target: aarch64-apple-darwin
             manylinux: auto
@@ -137,7 +148,11 @@ jobs:
           args: --release -m crates/gehi-py/Cargo.toml --out dist
           manylinux: ${{ matrix.manylinux }}
           before-script-linux: |
-            dnf install -y cmake ninja-build clang clang-devel nasm perl perl-IPC-Cmd
+            DEPS="cmake ninja-build clang clang-devel perl perl-IPC-Cmd"
+            if [ "$(uname -m)" = "x86_64" ]; then
+              DEPS="$DEPS nasm"
+            fi
+            dnf install -y $DEPS
 
       - name: Smoke-test built wheel (native host targets)
         if: matrix.target != 'x86_64-apple-darwin'
@@ -187,3 +202,32 @@ jobs:
         with:
           generate_release_notes: true
           files: all-artifacts/*
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: [publish-release]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    environment:
+      name: pypi
+      url: https://pypi.org/p/gehi
+    permissions:
+      id-token: write
+    steps:
+      - name: Download Python wheels
+        uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist
+          merge-multiple: true
+
+      - name: Download Python sdist
+        uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+      - name: Publish wheels & sdist to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

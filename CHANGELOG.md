@@ -2,6 +2,29 @@
 
 All notable changes to **GEHi** are documented in this file.
 
+## [1.1.0] - 2026-12-12
+
+### Added
+- **Unified Streaming TIFF IFD Reader & Pure-Rust Streaming Overviews**:
+  - Consolidated duplicated Classic/BigTIFF header & IFD0 parsers into a single file-backed streaming `gehi_core::raster::TiffIfdReader` supporting Uncompressed, Deflate (with horizontal differencing), and JPEG-in-TIFF (`zune-jpeg`, including shared `JPEGTables` tag 347).
+  - Upgraded pure-Rust overview/COG fallback (`build_overviews_pure_rust`) to stream IFD0 and pyramid levels stripe-by-stripe with automatic temp-file spill (`RasterPlane`) when intermediate levels exceed `max_raster_bytes` — unlocking pure-Rust overviews for JPEG/passthrough source GeoTIFFs and removing full-image RAM caps.
+- **Explicit Compression & Snapping Telemetry + Selection Enhancements**:
+  - Exposed backwards-compatible `effective_compression` and `grid_snapped_to_tiles` fields on `DownloadReport`, `ProvenanceReport`, and `WaybackDownloadReport` so callers can programmatically distinguish active `jpeg_passthrough` from automatic `deflate` fallback.
+  - Added `SelectionRule::LatestN { n, min_coverage }`, `CatalogReport::merge`, `BatchDownloadTask.source`, and dual-source (`source="all"`) fallback compilation (`compile_selection_with_preferred_source`).
+- **Esri Wayback Full-Stack Alignment**:
+  - Added `WaybackDownloadOptions` and `WaybackClient::download_geotiff_with_options` with native `EPSG:3857` 256×256 `jpeg-passthrough` (zero decode / zero re-encode), `.tfw` world file, streaming `preview_png`, `provenance.json`, and `--crs` reprojection via `gdalwarp`.
+  - Added `WaybackClient::plan_download`, `WaybackClient::read_array`, `WaybackClient::dump_tiles`, and `WaybackClient::fetch_unique_tiles_map`; wired `source="wayback"` into Python `plan` / `read_array` / `dump_tiles`, CLI `gehi download` / `gehi dump`, and upgraded CLI `gehi batch --source wayback` to cross-task tile-deduped concurrent execution.
+- **STAC 1.0.0 Cloud-Native Metadata Export**:
+  - Added pure-Rust `gehi_core::export::stac` (`StacItemInput`, `write_stac_item`, `write_stac_collection`) emitting STAC 1.0.0 Items & Collections with `proj:*` v1.1.0 extension, WGS84 footprints, and relative POSIX asset links.
+  - Exposed `--stac` (`gehi download`), `--out-stac <DIR>` (`gehi batch`), `stac_json` (`Client.download_geotiff`), and `gehi.export_stac(...)` in Python.
+- **Mixed Dual-Source Batch Routing & CLI/SDK Polish**:
+  - Enabled per-task `source` (`google` / `wayback`) routing for `--pack tif` in both `gehi batch --source all` (CLI) and `Client.download_batch` (Python), preserving original task order, unified `JobLedger` / `--resume`, and combined STAC 1.0.0 Collection export (while keeping `--pack gpkg|mbtiles` single-source to preserve native CRS integrity).
+  - Added upfront `--stac` overwrite protection (`GEHI_IO`, exit `7`) in `gehi download`, surfaced `compression`, `snapped`, Wayback sidecar paths, and STAC paths in `--format text`, consolidated shared file/path/raster helpers into `gehi_core::fs_util` and `gehi_core::raster::bounds_from_geotransform`, split oversized `wayback/geotiff.rs` and `cli/output.rs` modules, and synced `skills/gehi/` references to `v1.1`.
+- **Distribution, Python Quality Gates & Live Protocol Canary**:
+  - Added native Linux `aarch64` CLI binaries and `manylinux_2_28` `aarch64` wheels (`ubuntu-24.04-arm`) plus `publish-pypi` (PyPI OIDC Trusted Publishing guarded by `vars.ENABLE_PYPI_PUBLISH == 'true'`) to `.github/workflows/release.yml`.
+  - Added `ruff check python examples` and `mypy python/gehi examples` gates to `.github/workflows/ci.yml` with matching `[tool.ruff]` / `[tool.mypy]` configuration in `pyproject.toml`.
+  - Added weekly + manual `.github/workflows/live-smoke.yml` upstream protocol canary probing Google `dbRoot.v5` and Esri Wayback releases.
+
 ## [1.0.1] - 2026-12-12
 
 ### Fixed

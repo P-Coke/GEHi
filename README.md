@@ -12,19 +12,21 @@
 
 ---
 
-## Highlights (v1.0)
+## Highlights (v1.1)
 
 - **Blazing Throughput & Low Footprint**:
   - BoringSSL Chrome HTTP/2 (`wreq`) + per-egress BBR/AIMD congestion control + **BBR cross-session warm-start** (`meta.sqlite`) + **Goodput-RTT joint routing** + **tail-latency hedging**.
-  - Default **`--compression jpeg-passthrough`**: zero-decode, zero-reencode raw JPEG tiles written directly into 256×256 tiled `YCbCr JPEG` GeoTIFF (**6.8× smaller**, **2.0× lower RAM**, **~26% faster end-to-end** vs Deflate), snapping the output extent outward to exact 256 px tile boundaries. Automatically falls back to pixel-exact `deflate` whenever pixel-modifying options (`--alpha`, `--clip`, `--crs`, `--fallback-levels`, `--preview-png`, `--overviews`, `--cog`) are enabled.
+  - Default **`--compression jpeg-passthrough`** for **both Google Earth (`EPSG:4326`) and Esri Wayback (`EPSG:3857`)**: zero-decode, zero-reencode raw JPEG tiles written directly into 256×256 tiled `YCbCr JPEG` GeoTIFF (**6.8× smaller**, **2.0× lower RAM**, **~26% faster end-to-end** vs Deflate), snapping the output extent outward to exact 256 px tile boundaries. Automatically falls back to pixel-exact `deflate` whenever pixel-modifying options (`--alpha`, `--clip`, `--crs`, `--fallback-levels`, `--preview-png`, `--overviews`, `--cog`) are enabled, and explicitly reports `effective_compression` & `grid_snapped_to_tiles`.
+  - Streaming file-backed `TiffIfdReader` + stripe-by-stripe pure-Rust overview/COG builder with automatic temp-file spill (supports JPEG/passthrough source GeoTIFFs without full-image RAM caps).
   - Default **`--cache meta`**: caches only `meta.sqlite` (`dbRoot.v5` + `qp-*` packets + BBR warm-start); never creates `tiles.sqlite` unless `--cache full` is explicitly requested.
 - **Structured "Catalog → Filter → Download" Pipeline**:
   - `gehi catalog` runs a single joint 4-level BFS `qp-*` pass across all vector features and exports `catalog.csv` (with a `select` column for Excel/Pandas/Agent curation) plus a `Year × Feature` coverage matrix CSV.
-  - Supports `--provider-include` / `--provider-exclude` regex/substring filters and declarative JSON selection specs (`--spec`).
-- **Multi-Format Vector Support**:
+  - Supports `--provider-include` / `--provider-exclude` regex/substring filters, declarative JSON selection specs (`--spec`: `yearly` / `date_window` / `exact_dates` / `latest_n`), and dual-source fallback compilation.
+- **Multi-Format Vector Support & STAC 1.0.0 Export**:
   - Native `.geojson`, `.shp`, `.gpkg`, `.kml`, `.kmz`, `.wkt` with automatic WGS84 reprojection and `--id-field` multi-feature splitting (`gehi.read_features` & `gehi.features_from_geodataframe` in Python).
+  - Built-in pure-Rust **STAC 1.0.0** Item & Collection exporter (`--stac`, `--out-stac`, `gehi.export_stac`) with `proj:*` v1.1.0 extension and relative POSIX asset links.
 - **Dual Historical Imagery Sources**:
-  - Unified `--source google|wayback|all` interface covering **Google Earth** (Keyhole `EPSG:4326`, zoom `0..=30`) and **Esri World Imagery Wayback** (native `EPSG:3857`, zoom `0..=23`) with **parallel speculative segment skip-chain** date discovery (~8× faster than serial probing).
+  - Unified `--source google|wayback|all` interface covering **Google Earth** (Keyhole `EPSG:4326`, zoom `0..=30`) and **Esri World Imagery Wayback** (native `EPSG:3857`, zoom `0..=23`) across `dates`, `catalog`, `plan`, `download`, `read_array`, `dump`, and cross-task tile-deduped concurrent `batch`.
 - **Industrial Batch Scheduler & Lossless Packaging**:
   - Continuous sliding window + max-overlap greedy admission for GeoTIFF batches, streaming per-feature ready flush for lossless multi-temporal **`--pack gpkg|mbtiles`**, multi-proxy pools (`--proxy`, `--proxy-file` txt/json/toml, `--include-direct`), persistent `JobLedger` (`job_state.jsonl`, `failed_tasks.csv/jsonl`), and millisecond idempotent `--resume`.
 - **Agent-Native CLI & Progressive Skill**:
@@ -52,7 +54,7 @@ Measured on Windows x86_64 over a single local proxy (`--cache meta`, 0 throttle
 Download prebuilt single-file CLI binaries (`gehi.exe` / `gehi`) or cross-platform `abi3-py39` Python wheels (`gehi-*.whl`) directly from [GitHub Releases](https://github.com/P-Coke/GEHi/releases):
 
 ```bash
-pip install gehi-1.0.1-cp39-abi3-*.whl
+pip install gehi-1.1.0-cp39-abi3-*.whl
 ```
 
 ### Build from Source

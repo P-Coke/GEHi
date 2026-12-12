@@ -1,10 +1,12 @@
 use crate::commands::CommandExecution;
-use crate::commands::args::{DumpArgs, GlobalArgs};
+use crate::commands::args::{CliSource, DumpArgs, GlobalArgs};
 use crate::commands::helpers::{
-    build_engine_config, enforce_local_tile_budget, fail_early, parse_aoi_args, parse_target_date,
-    validate_fallback, validate_template_safety, write_json_atomic,
+    build_engine_config, build_wayback_client, enforce_local_tile_budget, fail_early,
+    parse_aoi_args, parse_target_date, select_wayback_release, validate_fallback,
+    validate_template_safety, write_json_atomic,
 };
 use crate::output::{CommandOutput, build_progress_callback, resolve_progress_mode};
+use gehi_core::provider::{WAYBACK_MAX_ZOOM, aoi_to_xyz_tiles};
 use gehi_core::{
     Aoi, DateMatchPolicy, DumpOptions, DumpReport, GehiEngine, GehiError, MAX_LEVEL, PackedDate,
     ResolveOptions, Result,
@@ -51,6 +53,97 @@ pub async fn exec_dump(
     }
     if let Err(e) = validate_template_safety(&args.format_template) {
         return fail_early(e, warnings);
+    }
+
+    if args.source == CliSource::All {
+        return fail_early(
+            GehiError::invalid_input(
+                "gehi dump requires a single --source ('google' or 'wayback'), not 'all'",
+            ),
+            warnings,
+        );
+    }
+
+    if args.source == CliSource::Wayback {
+        if args.zoom > WAYBACK_MAX_ZOOM {
+            return fail_early(
+                GehiError::invalid_input(format!(
+                    "Wayback zoom level {} exceeds WAYBACK_MAX_ZOOM ({WAYBACK_MAX_ZOOM})",
+                    args.zoom
+                )),
+                warnings,
+            );
+        }
+        if args.max_tiles > 0 {
+            let xyz = match aoi_to_xyz_tiles(&aoi, args.zoom) {
+                Ok(t) => t,
+                Err(e) => return fail_early(e, warnings),
+            };
+            if xyz.len() > args.max_tiles {
+                return fail_early(
+                    GehiError::budget_exceeded(format!(
+                        "Wayback dump requires {} tiles at zoom {}, exceeding --max-tiles ({})",
+                        xyz.len(),
+                        args.zoom,
+                        args.max_tiles
+                    )),
+                    warnings,
+                );
+            }
+        }
+        let cfg = match build_engine_config(global, warnings, None, None) {
+            Ok(c) => c,
+            Err(e) => return fail_early(e, warnings),
+        };
+        let client = match build_wayback_client(&cfg) {
+            Ok(c) => c,
+            Err(e) => return fail_early(e, warnings),
+        };
+        let releases = match client.fetch_releases(false).await {
+            Ok(r) => r,
+            Err(e) => return fail_early(e, warnings),
+        };
+        let rel = match select_wayback_release(
+            &releases,
+            target_date,
+            match_policy,
+            args.max_date_diff_days,
+        ) {
+            Ok(r) => r,
+            Err(e) => return fail_early(e, warnings),
+        };
+        let tmpl = if args.format_template.trim() == "{z}/{col}/{row}.jpg" {
+            "{z}/{x}/{y}.jpg"
+        } else {
+            args.format_template.as_str()
+        };
+        return match client
+            .dump_tiles(
+                &aoi,
+                args.zoom,
+                rel,
+                &args.output,
+                Some(tmpl),
+                !args.no_manifest,
+                (args.max_tiles > 0).then_some(args.max_tiles),
+            )
+            .await
+        {
+            Ok(report) => {
+                if report.missing_tiles > 0 {
+                    warnings.push(format!(
+                        "{}/{} Wayback tiles were missing or unavailable during dump.",
+                        report.missing_tiles, report.total_tiles
+                    ));
+                }
+                CommandExecution {
+                    result: Ok(CommandOutput::Dump(report)),
+                    warnings: std::mem::take(warnings),
+                    metrics: None,
+                }
+            }
+            Err(e) => fail_early(e, warnings),
+        };
     }
 
     // Enforce --max-tiles locally BEFORE touching the network.

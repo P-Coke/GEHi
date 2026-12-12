@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "gehi"
-version = "1.0.1"
+version = "1.1.0"
 description = "High-performance Rust + Python engine and CLI for Google Earth Historical Imagery and Esri World Imagery Wayback"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -48,3 +48,23 @@ manifest-path = "crates/gehi-py/Cargo.toml"
 python-source = "python"
 module-name = "gehi._gehi"
 features = ["pyo3/extension-module"]
+
+[tool.ruff]
+target-version = "py39"
+line-length = 120
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["gehi"]
+
+[tool.mypy]
+python_version = "3.10"
+mypy_path = "python"
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+check_untyped_defs = true
+ignore_missing_imports = true

@@ -1,4 +1,4 @@
-# GEHi v0.2 CLI Recipes
+# GEHi v1.1 CLI Recipes
 
 All commands accept global flags before or after the subcommand. AOI subcommands require **exactly one** of `--bbox W,S,E,N`, `--aoi <FILE>`, or `--wkt "<WKT>"`.
 
@@ -73,7 +73,7 @@ gehi catalog --aoi ./plots.shp --id-field plot_id -z 17 \
   --max-tiles 5000 --out-csv ./catalog.csv --out-matrix ./coverage_matrix.csv
 ```
 
-- `catalog.csv` columns: `feature_id,source,date,year,month,provider_id,provider_name,coverage_ratio,exact_tiles,total_tiles,zoom,select`. Edit `select` to `1` for rows you want to download, then pass to `gehi batch --tasks ./catalog.csv --aoi ./plots.shp --id-field plot_id -o ./out/`.
+- `catalog.csv` columns: `feature_id,source,date,year,month,provider_id,provider_name,coverage_ratio,exact_tiles,total_tiles,zoom,select`. Edit `select` to `1` for rows you want to download, then pass to `gehi batch --manifest ./catalog.csv --aoi ./plots.shp --id-field plot_id --source all --pack tif --out-dir ./out/`.
 - `coverage_matrix.csv`: rows = `feature_id`, columns = sorted years, cells = `YYYY-MM-DD (cov%)`.
 
 ## 4. `plan` — Dry-Run Budget & Date-Fidelity Check
@@ -87,29 +87,35 @@ gehi plan --bbox 116.385,39.900,116.400,39.915 -z 17 \
 gehi plan --aoi ./aoi.kml -z 17 --source wayback --date 2020-05-01 --match closest --max-date-diff-days 30
 ```
 
-## 5. `download` — GeoTIFF, COG/Overviews, GPKG/MBTiles & Multi-Date Stack
+## 5. `download` — GeoTIFF, COG/Overviews, STAC 1.0.0, GPKG/MBTiles & Multi-Date Stack
 
 ```bash
-# Single GeoTIFF with pure-Rust tiled overviews or COG (--cog uses gdal_translate -of COG with pure-Rust fallback)
+# Single GeoTIFF with streaming pure-Rust tiled overviews (or --cog) and STAC 1.0.0 Item sidecar
 gehi download --bbox 116.385,39.900,116.400,39.915 -z 17 \
   --source google --date 2020-05-01 --match on_or_before --fallback-levels 1 \
-  --compression deflate --overviews --provenance --preview-png ./out/preview.png \
+  --compression deflate --overviews --provenance --stac --preview-png ./out/preview.png \
   --max-raster-mb 512 -o ./out/aoi_2020_z17.tif
 
 # Multi-date time-series packaged losslessly into ONE GeoPackage or MBTiles (zero JPEG re-encode)
 gehi download --aoi ./aoi.gpkg -z 17 --source google \
   --date 2016-06-01,2020-06-01,2024-06-01 --pack gpkg -o ./out/aoi_stack.gpkg
 
-# Esri Wayback native EPSG:3857 COG export
+# Esri Wayback native EPSG:3857 GeoTIFF (supports jpeg-passthrough, sidecars, --crs, --overviews/--cog, --stac)
 gehi download --aoi ./aoi.geojson -z 17 --source wayback --date 2022-06-01 \
-  --cog --alpha --clip-aoi -o ./out/aoi_wayback_2022.tif
+  --world-file --provenance --stac --cog -o ./out/aoi_wayback_2022.tif
 ```
 
-Other download flags: `--pack <tif|gpkg|mbtiles>`, `--compression <jpeg-passthrough|deflate|zstd|lzw|jpeg|none>` (default `jpeg-passthrough`: snaps to 256px tile bounds with zero decode/re-encode, and automatically falls back to `deflate` when `--alpha`, `--clip-aoi`, `--crs`, `--fallback-levels`, or `--preview-png` is active), `--jpeg-quality` (`90`), `--alpha`/`--no-alpha` (CLI default 3-band RGB), `--crs <EPSG:...>`, `--resample <nearest|bilinear>`, `--bigtiff <auto|yes|no>`, `--world-file`, `--preview-max-edge` (`1024`), `--max-date-diff-days`, `--max-tiles` (`5000`), `--overwrite`.
+Other download flags:
+- `--pack <tif|gpkg|mbtiles>`, `--compression <jpeg-passthrough|deflate|zstd|lzw|jpeg|none>` (default `jpeg-passthrough` for both Google & Wayback: snaps to 256px tile bounds with zero decode/re-encode, and automatically falls back to `deflate` when `--alpha`, `--clip-aoi`, `--crs`, `--fallback-levels`, or `--preview-png` is active).
+- Every GeoTIFF report exposes `effective_compression` and `grid_snapped_to_tiles` so callers know whether passthrough or decoded compression was used and whether output bounds were tile-snapped.
+- `--stac` writes a STAC 1.0.0 Item sidecar (`<output>.stac.json`, or `<out_dir>/collection.json` for multi-date stacks) with upfront `--overwrite` protection.
+- `--jpeg-quality` (`90`), `--alpha`/`--no-alpha` (CLI default 3-band RGB), `--crs <EPSG:...>`, `--resample <nearest|bilinear>`, `--bigtiff <auto|yes|no>`, `--world-file`, `--preview-max-edge` (`1024`), `--max-date-diff-days`, `--max-tiles` (`5000`), `--overwrite`.
 
 ## 6. `batch` — Global Flattened Batch Scheduler ("下片")
 
-Schedules 100+ small polygons across multiple dates using a continuous sliding window with max-overlap greedy admission (`--max-active-tasks 16`, `--max-ram-mb 512`), global tile deduplication, persistent job ledger (`job_state.jsonl`, `failed_tasks.jsonl`, `failed_tasks.csv`), and `--resume`.
+Schedules 100+ small polygons across multiple dates using a continuous sliding window with max-overlap greedy admission (`--max-active-tasks 16`, `--max-ram-mb 512`), global tile deduplication, persistent job ledger (`job_state.jsonl`, `failed_tasks.jsonl`, `failed_tasks.csv`), `--resume`, and optional `--out-stac <DIR>` STAC 1.0.0 Collection export.
+
+For `--pack tif`, `gehi batch --source all` (and mixed-source `catalog.csv` / JSONL manifests) automatically routes each task by its `source` (`google` / `wayback`) into the Google sliding-window scheduler and the deduplicated concurrent Wayback batch runner while preserving original task ordering and a single unified ledger + STAC Collection. (`--pack gpkg|mbtiles` requires a single homogeneous `--source google|wayback`.)
 
 ```bash
 # Mode A: From human-edited catalog.csv (rows with select==1), packed per-feature into <feature_id>.gpkg
@@ -117,19 +123,19 @@ gehi --proxy-file ./proxies.txt batch \
   --manifest ./catalog.csv --aoi ./plots.shp --id-field plot_id \
   --source google --pack gpkg --out-dir ./out/gpkg/ --job-dir ./job_ledger/
 
-# Mode B: Declarative SelectionRule JSON (--spec)
+# Mode B: Mixed dual-source (--source all) declarative SelectionRule JSON (--spec) + STAC Collection
 gehi batch --aoi ./plots.gpkg --id-field plot_id --spec ./rules.json -z 17 \
-  --source google --cog --out-dir ./out/tifs/ --job-dir ./job_ledger/
+  --source all --pack tif --cog --out-dir ./out/tifs/ --job-dir ./job_ledger/ --out-stac ./out/stac/
 
-# Mode C: Heterogeneous JSONL manifest
-gehi batch --tasks ./tasks.jsonl --max-tiles 5000 --job-dir ./job_ledger/
+# Mode C: Heterogeneous JSONL manifest (per-line "source": "google" | "wayback")
+gehi batch --tasks ./tasks.jsonl --source all --max-tiles 5000 --job-dir ./job_ledger/
 
 # Resume an interrupted or partially failed batch job (pass original manifest/spec + --resume)
 gehi batch --manifest ./catalog.csv --aoi ./plots.shp --id-field plot_id \
-  --out-dir ./out/gpkg/ --resume ./job_ledger/ --retry-only-retryable
+  --source all --out-dir ./out/tifs/ --resume ./job_ledger/ --retry-only-retryable
 ```
 
-**Declarative `--spec` (`rules.json`) example** (`kind`: `yearly` | `date_window` | `exact_dates`; `pick`: `best_coverage` | `latest` | `all` | `{"closest_to":"YYYY-MM-DD"}`):
+**Declarative `--spec` (`rules.json`) examples** (`kind`: `yearly` | `date_window` | `exact_dates` | `latest_n`; `pick`: `best_coverage` | `latest` | `all` | `{"closest_to":"YYYY-MM-DD"}`; optional `preferred_sources`: `["google", "wayback"]`):
 
 ```json
 [
@@ -142,25 +148,39 @@ gehi batch --manifest ./catalog.csv --aoi ./plots.shp --id-field plot_id \
       "season_from": [6, 1],
       "season_to": [9, 30],
       "pick": "best_coverage",
-      "min_coverage": 0.9
+      "min_coverage": 0.9,
+      "preferred_sources": ["google", "wayback"]
+    }
+  },
+  {
+    "feature_id": "priority_plot",
+    "rule": {
+      "kind": "latest_n",
+      "n": 3,
+      "min_coverage": 0.85,
+      "preferred_sources": ["google", "wayback"]
     }
   }
 ]
 ```
 
-**JSONL `tasks.jsonl` line example** (`bbox` string or `[w,s,e,n]`, `aoi`, or `wkt`; `zoom`, `output` required):
+**JSONL `tasks.jsonl` line example** (`bbox` string or `[w,s,e,n]`, `aoi`, or `wkt`; `zoom`, `output` required; optional `source`: `"google" | "wayback"`):
 
 ```json
-{"id":"site1","bbox":"116.385,39.900,116.400,39.915","zoom":17,"date":"2020-05-01","match":"on_or_before","fallback_levels":1,"provenance":true,"output":"./out/site1.tif"}
+{"id":"site1","source":"google","bbox":"116.385,39.900,116.400,39.915","zoom":17,"date":"2020-05-01","match":"on_or_before","fallback_levels":1,"provenance":true,"output":"./out/site1.tif"}
 ```
 
-## 7. `dump` — Raw Validated Keyhole JPEG Tiles
+## 7. `dump` — Raw Validated JPEG Tiles (Google Earth & Esri Wayback)
 
 ```bash
-# Default template: {z}/{col}/{row}.jpg; placeholders: {z},{col},{row},{path},{date},{epoch},{provider}
-gehi dump --bbox 116.385,39.900,116.400,39.915 -z 17 --date 2020-05-01 \
+# Google Earth Keyhole tiles (default template: {z}/{col}/{row}.jpg; placeholders: {z},{col},{row},{path},{date},{epoch},{provider})
+gehi dump --bbox 116.385,39.900,116.400,39.915 -z 17 --source google --date 2020-05-01 \
   --match on_or_before --fallback-levels 1 \
   --format-template "{z}/{date}_{col}_{row}.jpg" -o ./out/tiles/
+
+# Esri Wayback Web Mercator tiles (default template: {z}/{x}/{y}.jpg; placeholders: {z},{x},{y},{date},{release})
+gehi dump --bbox 116.385,39.900,116.400,39.915 -z 17 --source wayback --date 2022-06-01 \
+  --format-template "{release}/{z}_{x}_{y}.jpg" -o ./out/wb_tiles/
 # Pass --no-manifest to skip manifest.json
 ```
 

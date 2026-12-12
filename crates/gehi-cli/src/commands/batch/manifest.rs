@@ -5,7 +5,7 @@ use crate::commands::helpers::{
 };
 use gehi_core::{
     Aoi, BBox, BatchDownloadTask, BigTiffMode, DateMatchPolicy, DownloadOptions,
-    FeatureSelectionRule, GehiError, MAX_LEVEL, ResampleMode, Result, SelectionRule,
+    FeatureSelectionRule, GehiError, ImagerySource, MAX_LEVEL, ResampleMode, Result, SelectionRule,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ enum BboxInput {
 #[derive(Debug, Deserialize)]
 struct BatchTaskSpec {
     id: Option<String>,
+    source: Option<String>,
     bbox: Option<BboxInput>,
     aoi: Option<PathBuf>,
     wkt: Option<String>,
@@ -206,12 +207,33 @@ pub(super) fn parse_jsonl_tasks(path: &Path, args: &BatchArgs) -> Result<Vec<Bat
             max_raster_bytes,
         };
 
+        let task_source = match spec
+            .source
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("wayback" | "esri" | "esri_wayback") => ImagerySource::EsriWayback,
+            Some("google" | "google_earth") => ImagerySource::GoogleEarth,
+            Some(other) => {
+                return Err(GehiError::invalid_input(format!(
+                    "Invalid source '{other}' at line {line_no} in '{}'; expected 'google' or 'wayback'",
+                    path.display()
+                )));
+            }
+            None => match args.source {
+                crate::commands::args::CliSource::Wayback => ImagerySource::EsriWayback,
+                _ => ImagerySource::GoogleEarth,
+            },
+        };
+
         tasks.push(BatchDownloadTask {
             id: spec.id.unwrap_or_else(|| format!("task-{line_no}")),
             aoi,
             zoom: spec.zoom,
             out_path: spec.output,
             options: opts,
+            source: task_source,
         });
     }
 

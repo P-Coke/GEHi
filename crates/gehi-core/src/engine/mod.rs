@@ -20,6 +20,7 @@ pub use batch::{
 pub use catalog::{
     CatalogEntry, CatalogFeatureSummary, CatalogOptions, CatalogReport, FeatureSelectionRule,
     SelectionRule, WindowPick, compile_from_catalog_csv, compile_selection,
+    compile_selection_with_preferred_source,
 };
 pub use config::{
     AvailabilityOptions, DateMatchPolicy, DownloadOptions, DumpOptions, EgressPoolConfig,

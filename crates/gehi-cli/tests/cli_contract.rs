@@ -812,3 +812,230 @@ fn cache_stats_reports_existing_tiles_sqlite_even_under_default_meta_mode() {
         "l3_tiles.file_bytes should be reported: {json}"
     );
 }
+
+#[test]
+fn dump_wayback_zoom_budget_and_source_all_guardrails_work_without_network() {
+    let tmp = TempDir::new().unwrap();
+    let dump_dir = tmp.path().join("wb_dump");
+
+    // 1. Wayback zoom > 23 must fail fast with GEHI_INVALID_INPUT (exit 2)
+    let bad_zoom = run_gehi(
+        &[
+            "dump",
+            "--source",
+            "wayback",
+            "--bbox",
+            "116.39,39.90,116.40,39.91",
+            "-z",
+            "24",
+            "-o",
+            dump_dir.to_str().unwrap(),
+        ],
+        tmp.path(),
+    );
+    assert_eq!(bad_zoom.status.code(), Some(2));
+    let j_zoom = parse_stdout_json(&bad_zoom);
+    assert_envelope_shape(&j_zoom, false, "dump");
+    assert_eq!(j_zoom["error"]["code"], "GEHI_INVALID_INPUT");
+
+    // 2. Wayback --max-tiles budget guardrail triggers offline with exit 4
+    let bad_budget = run_gehi(
+        &[
+            "dump",
+            "--source",
+            "wayback",
+            "--bbox",
+            "116.0,39.0,117.0,40.0",
+            "-z",
+            "16",
+            "--max-tiles",
+            "25",
+            "-o",
+            dump_dir.to_str().unwrap(),
+        ],
+        tmp.path(),
+    );
+    assert_eq!(bad_budget.status.code(), Some(4));
+    let j_budget = parse_stdout_json(&bad_budget);
+    assert_envelope_shape(&j_budget, false, "dump");
+    assert_eq!(j_budget["error"]["code"], "GEHI_BUDGET_EXCEEDED");
+
+    // 3. dump --source all is rejected cleanly with exit 2
+    let bad_all = run_gehi(
+        &[
+            "dump",
+            "--source",
+            "all",
+            "--bbox",
+            "116.39,39.90,116.40,39.91",
+            "-z",
+            "15",
+            "-o",
+            dump_dir.to_str().unwrap(),
+        ],
+        tmp.path(),
+    );
+    assert_eq!(bad_all.status.code(), Some(2));
+    let j_all = parse_stdout_json(&bad_all);
+    assert_envelope_shape(&j_all, false, "dump");
+    assert_eq!(j_all["error"]["code"], "GEHI_INVALID_INPUT");
+    assert!(!dump_dir.exists());
+}
+
+#[test]
+fn download_stac_overwrite_guard_blocks_existing_stac_sidecar_offline() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Google single GeoTIFF with pre-existing <out>.stac.json fails fast (exit 7 / GEHI_IO)
+    let tif_g = tmp.path().join("scene_g.tif");
+    let stac_g = tif_g.with_extension("stac.json");
+    std::fs::write(&stac_g, b"stac-google-sentinel").unwrap();
+    let out_g = run_gehi(
+        &[
+            "download",
+            "--bbox",
+            "116.39,39.90,116.40,39.91",
+            "-z",
+            "15",
+            "--stac",
+            "-o",
+            tif_g.to_str().unwrap(),
+        ],
+        tmp.path(),
+    );
+    assert_eq!(out_g.status.code(), Some(7));
+    let jg = parse_stdout_json(&out_g);
+    assert_envelope_shape(&jg, false, "download");
+    assert_eq!(jg["error"]["code"], "GEHI_IO");
+    assert_eq!(std::fs::read(&stac_g).unwrap(), b"stac-google-sentinel");
+    assert!(!tif_g.exists());
+
+    // 2. Wayback single GeoTIFF with pre-existing <out>.stac.json fails fast (exit 7 / GEHI_IO)
+    let tif_w = tmp.path().join("scene_w.tif");
+    let stac_w = tif_w.with_extension("stac.json");
+    std::fs::write(&stac_w, b"stac-wayback-sentinel").unwrap();
+    let out_w = run_gehi(
+        &[
+            "download",
+            "--source",
+            "wayback",
+            "--bbox",
+            "116.39,39.90,116.40,39.91",
+            "-z",
+            "15",
+            "--stac",
+            "-o",
+            tif_w.to_str().unwrap(),
+        ],
+        tmp.path(),
+    );
+    assert_eq!(out_w.status.code(), Some(7));
+    let jw = parse_stdout_json(&out_w);
+    assert_envelope_shape(&jw, false, "download");
+    assert_eq!(jw["error"]["code"], "GEHI_IO");
+    assert_eq!(std::fs::read(&stac_w).unwrap(), b"stac-wayback-sentinel");
+    assert!(!tif_w.exists());
+}
+
+#[test]
+fn batch_source_all_rejects_gpkg_and_resumes_mixed_dual_source_offline() {
+    let tmp = TempDir::new().unwrap();
+    let job_dir = tmp.path().join("mixed_job");
+    std::fs::create_dir_all(&job_dir).unwrap();
+
+    let g_tif = tmp.path().join("task_google.tif");
+    let w_tif = tmp.path().join("task_wayback.tif");
+    std::fs::write(&g_tif, b"done-google-tif").unwrap();
+    std::fs::write(&w_tif, b"done-wayback-tif").unwrap();
+
+    let tasks_file = tmp.path().join("mixed_tasks.jsonl");
+    let line_g = serde_json::json!({
+        "id": "mix-google",
+        "source": "google",
+        "bbox": "116.39,39.90,116.40,39.91",
+        "zoom": 15,
+        "date": "2020-05-01",
+        "output": g_tif
+    });
+    let line_w = serde_json::json!({
+        "id": "mix-wayback",
+        "source": "wayback",
+        "bbox": "116.39,39.90,116.40,39.91",
+        "zoom": 15,
+        "date": "2022-08-01",
+        "output": w_tif
+    });
+    std::fs::write(&tasks_file, format!("{line_g}\n{line_w}\n")).unwrap();
+
+    // 1. --source all with --pack gpkg must be rejected with GEHI_INVALID_INPUT (exit 2)
+    let bad_gpkg = run_gehi(
+        &[
+            "batch",
+            "--manifest",
+            tasks_file.to_str().unwrap(),
+            "--source",
+            "all",
+            "--pack",
+            "gpkg",
+            "--out-dir",
+            tmp.path().join("gpkg_out").to_str().unwrap(),
+        ],
+        tmp.path(),
+    );
+    assert_eq!(bad_gpkg.status.code(), Some(2));
+    let j_gpkg = parse_stdout_json(&bad_gpkg);
+    assert_envelope_shape(&j_gpkg, false, "batch");
+    assert_eq!(j_gpkg["error"]["code"], "GEHI_INVALID_INPUT");
+
+    // 2. --source all with --pack tif + --resume skips both Google and Wayback done tasks offline!
+    let led_g = serde_json::json!({
+        "task_id": "mix-google",
+        "status": "done",
+        "out_path": g_tif,
+        "retryable": false,
+        "updated_at_utc": "2026-01-01T00:00:00Z"
+    });
+    let led_w = serde_json::json!({
+        "task_id": "mix-wayback",
+        "status": "done",
+        "out_path": w_tif,
+        "retryable": false,
+        "updated_at_utc": "2026-01-01T00:00:00Z"
+    });
+    std::fs::write(
+        job_dir.join("job_state.jsonl"),
+        format!("{led_g}\n{led_w}\n"),
+    )
+    .unwrap();
+
+    let ok_resume = run_gehi(
+        &[
+            "batch",
+            "--manifest",
+            tasks_file.to_str().unwrap(),
+            "--source",
+            "all",
+            "--pack",
+            "tif",
+            "--resume",
+            job_dir.to_str().unwrap(),
+        ],
+        tmp.path(),
+    );
+    assert_eq!(
+        ok_resume.status.code(),
+        Some(0),
+        "mixed dual-source batch --resume should succeed offline: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_resume.stdout),
+        String::from_utf8_lossy(&ok_resume.stderr)
+    );
+    let j_res = parse_stdout_json(&ok_resume);
+    assert_envelope_shape(&j_res, true, "batch");
+    assert_eq!(j_res["data"]["total"], 2);
+    assert_eq!(j_res["data"]["succeeded"], 2);
+    assert_eq!(j_res["data"]["failed"], 0);
+    assert_eq!(j_res["data"]["results"][0]["id"], "mix-google");
+    assert_eq!(j_res["data"]["results"][1]["id"], "mix-wayback");
+    assert_eq!(j_res["data"]["results"][0]["ok"], true);
+    assert_eq!(j_res["data"]["results"][1]["ok"], true);
+}

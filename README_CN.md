@@ -1,4 +1,4 @@
-# GEHi — Google Earth & Esri Wayback 历史影像引擎 (v1.0)
+# GEHi — Google Earth & Esri Wayback 历史影像引擎 (v1.1)
 
 [![CI](https://github.com/P-Coke/GEHi/actions/workflows/ci.yml/badge.svg)](https://github.com/P-Coke/GEHi/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/P-Coke/GEHi)](https://github.com/P-Coke/GEHi/releases)
@@ -14,17 +14,18 @@
 
 ---
 
-## 核心工程特性（v1.0）
+## 核心工程特性（v1.1）
 
 1. **结构化“查片 → 挑片 → 下片”流水线（`catalog` + 声明式选片）**
    - `gehi catalog` 对全部矢量要素执行**单次联合 BFS `qp-*` 四叉树包聚合**，同时输出可人工勾选（`select` 列 `0`/`1`）的长表 `catalog.csv` 与 `Year × Feature` 覆盖率矩阵 CSV。
-   - 支持 `--provider-include` / `--provider-exclude` 影像供应商正则/子串过滤，以及声明式 `SelectionRule` JSON（`--spec`：`yearly` / `date_window` / `exact_dates`）直接编译为批量下载任务。
-2. **多格式矢量输入与自动重投影**
+   - 支持 `--provider-include` / `--provider-exclude` 影像供应商正则/子串过滤，以及声明式 `SelectionRule` JSON（`--spec`：`yearly` / `date_window` / `exact_dates` / `latest_n`）与双源优先/补齐选片直接编译为批量下载任务。
+2. **多格式矢量输入与 STAC 1.0.0 云原生元数据导出**
    - `--aoi` 原生支持 `.geojson`、`.shp`、`.gpkg`、`.kml`、`.kmz`、`.wkt`，非 `EPSG:4326` 矢量自动重投影至 WGS84，支持 `--id-field <COL>` 按属性拆分多要素 `feature_id`。
-   - Python SDK 提供 `gehi.read_features(path, id_field=None)` 与 `gehi.features_from_geodataframe(gdf, id_field=None)`。
-3. **双历史影像数据源（Google Earth + Esri Wayback）**
+   - 内置纯 Rust **STAC 1.0.0** Item / Collection 导出器（CLI `--stac` / `--out-stac <DIR>`、Python `stac_json` / `gehi.export_stac`），自带 `proj:*` v1.1.0 扩展与相对资产路径。
+   - Python SDK 提供 `gehi.read_features(path, id_field=None)`、`gehi.features_from_geodataframe(gdf, id_field=None)` 与 `gehi.export_stac(...)`。
+3. **双历史影像数据源全链路对齐（Google Earth + Esri Wayback）**
    - 通过 `--source google|wayback|all` 在 `dates`、`catalog`、`plan` 中检索 Google Earth（Keyhole `EPSG:4326`，zoom `0..=30`）、Esri World Imagery Wayback（原生 Web Mercator `EPSG:3857`，zoom `0..=23`；采用**并行 Wayback Skip-Chain 探测**大幅加速时相发现）或联合视图（`all`）。
-   - `download` / `batch` 支持指定具体数据源（`--source google` 或 `--source wayback`）。
+   - Wayback 已全面对齐 `jpeg-passthrough` 零重编码、`--crs`/`--preview-png`/`--provenance`/`.tfw`、`plan`、`read_array`、`dump` 以及跨任务瓦片去重并发批处理。
 4. **全局展平批量调度器、多代理池与断点续传（`gehi batch`）**
    - 面向 100+ 小多边形 × 多时相任务，采用**连续滑动窗口 + 最大重叠贪心准入（Continuous Sliding Window GeoTIFF Batch）**调度（`--max-active-tasks 16`、`--max-ram-mb 512`），消除波次尾部等待并进行跨任务全局瓦片去重拉取。
    - 支持 `--proxy`、`GEHI_PROXIES` 与 `--proxy-file`（`.txt` / `.json` / `.toml`）多代理出口池，可选 `--include-direct` 混用直连出口或 `--no-proxy` 强制直连；每个出口运行独立 HTTP/2 连接池（默认 `connections=8`，上限 `16`）、**BBR 跨会话热启动**（稳态窗口与最小 RTT 持久化于 `meta.sqlite`，1 小时内下次启动直接按 `0.6 × steady_window` 热启）与 **Goodput-RTT 联合路由**（默认 `min=16, initial=48, max=512`）。
@@ -42,7 +43,7 @@
 
 ```text
 GEHi/
-├── Cargo.toml                  # Rust Workspace（v1.0.1, edition 2024, rust-version 1.88）
+├── Cargo.toml                  # Rust Workspace（v1.1.0, edition 2024, rust-version 1.88）
 ├── pyproject.toml              # maturin 构建配置（gehi._gehi, abi3-py39）
 ├── crates/
 │   ├── gehi-core/              # 核心 Rust 引擎库

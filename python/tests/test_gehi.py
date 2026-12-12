@@ -12,7 +12,6 @@ import struct
 import tempfile
 import threading
 import unittest
-import urllib.parse
 import zipfile
 import zlib
 from pathlib import Path
@@ -21,7 +20,6 @@ import numpy as np
 from PIL import Image
 
 import gehi
-
 
 # ---------------------------------------------------------------------------
 # Minimal Keyhole Proto2 + Zlib + XOR + JPEG Synthetic Fixture Helpers
@@ -850,7 +848,7 @@ class _MockWaybackServer:
 
 class TestV02DefaultsAndConfig(unittest.TestCase):
     def test_version_and_unified_client_knobs(self) -> None:
-        self.assertEqual(gehi.__version__, "1.0.1")
+        self.assertEqual(gehi.__version__, "1.1.0")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             proxy_txt = tmp_path / "proxies.txt"
@@ -1137,6 +1135,137 @@ class TestV02CatalogPackAndWayback(unittest.TestCase):
                 )
                 self.assertTrue(wb_mb.exists())
                 self.assertGreater(wb_mb_rep["total_tiles"], 0)
+
+                # v1.1.0 Wayback alignment: jpeg_passthrough + stac_json + plan + read_array + dump_tiles
+                wb_pt = tmp_path / "wayback_pt.tif"
+                wb_pt_rep = client.download_geotiff(
+                    aoi,
+                    2,
+                    "2022-08-01",
+                    wb_pt,
+                    source="wayback",
+                    compression="jpeg_passthrough",
+                    world_file=True,
+                    provenance_json=True,
+                    stac_json=True,
+                )
+                self.assertEqual(wb_pt_rep["effective_compression"], "jpeg_passthrough")
+                self.assertTrue(wb_pt_rep["grid_snapped_to_tiles"])
+                self.assertTrue(Path(wb_pt_rep["stac_path"]).is_file())
+                stac_doc = json.loads(Path(wb_pt_rep["stac_path"]).read_text(encoding="utf-8"))
+                self.assertEqual(stac_doc["stac_version"], "1.0.0")
+                self.assertEqual(stac_doc["properties"]["proj:epsg"], 3857)
+
+                wb_plan = client.plan(aoi, 2, "2022-08-01", source="wayback")
+                self.assertEqual(wb_plan["source"], "wayback")
+                self.assertEqual(wb_plan["crs"], "EPSG:3857")
+                self.assertGreater(wb_plan["total_tiles"], 0)
+
+                wb_arr, wb_meta = client.read_array(aoi, 2, "2022-08-01", source="wayback")
+                self.assertEqual(wb_arr.ndim, 3)
+                self.assertEqual(wb_arr.shape[2], 3)
+                self.assertEqual(wb_meta["crs"], "EPSG:3857")
+
+                wb_dump = tmp_path / "wb_dump"
+                wb_dump_rep = client.dump_tiles(aoi, 2, "2022-08-01", wb_dump, source="wayback")
+                self.assertGreater(wb_dump_rep["written_tiles"], 0)
+                self.assertTrue((wb_dump / "manifest.json").is_file())
+
+                # v1.1.0 latest_n rule + gehi.export_stac Collection export
+                sel_tasks = client.compile_selection(
+                    cat_wb,
+                    rules=[{"kind": "latest_n", "n": 1, "min_coverage": 0.0}],
+                    features=[{"id": "wb_site", "aoi": aoi}],
+                    out_dir=tmp_path / "sel_out",
+                )
+                self.assertEqual(len(sel_tasks), 1)
+                self.assertEqual(sel_tasks[0]["source"], "esri_wayback")
+
+                stac_coll_dir = tmp_path / "stac_collection"
+                coll_rep = gehi.export_stac(
+                    [wb_pt_rep],
+                    stac_coll_dir,
+                    collection_id="py-test-coll",
+                    overwrite=True,
+                )
+                self.assertEqual(coll_rep["item_count"], 1)
+                self.assertTrue((stac_coll_dir / "collection.json").is_file())
+
+    def test_mixed_dual_source_download_batch_and_resume(self) -> None:
+        aoi = (10.0, 10.0, 40.0, 40.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            job_dir = tmp_path / "mixed_job"
+            out_g1 = tmp_path / "g1.tif"
+            out_wb = tmp_path / "wb1.tif"
+            out_g2 = tmp_path / "g2.tif"
+            mixed_tasks = [
+                {
+                    "id": "t-google-1",
+                    "source": "google",
+                    "aoi": aoi,
+                    "zoom": 2,
+                    "date": "2020-05-15",
+                    "out_path": out_g1,
+                },
+                {
+                    "id": "t-wayback-1",
+                    "source": "wayback",
+                    "aoi": aoi,
+                    "zoom": 2,
+                    "date": "2022-08-01",
+                    "out_path": out_wb,
+                },
+                {
+                    "id": "t-google-2",
+                    "source": "google_earth",
+                    "aoi": aoi,
+                    "zoom": 2,
+                    "date": "2018-06-15",
+                    "out_path": out_g2,
+                },
+            ]
+
+            with self._make_client(tmp_path / "cache") as client:
+                res = client.download_batch(mixed_tasks, job_dir=job_dir, pack="tif")
+                self.assertEqual(len(res), 3)
+                # Verify exact input ordering and per-source CRS routing
+                self.assertEqual([r["id"] for r in res], ["t-google-1", "t-wayback-1", "t-google-2"])
+                self.assertEqual([r["source"] for r in res], ["google", "wayback", "google"])
+                for r in res:
+                    self.assertIsNone(r.get("error"), f"unexpected batch error: {r}")
+                    self.assertTrue(Path(r["out_path"]).is_file())
+                    self.assertIsNotNone(r.get("report"))
+                self.assertEqual(res[0]["report"]["crs"], "EPSG:4326")
+                self.assertEqual(res[1]["report"]["crs"], "EPSG:3857")
+                self.assertEqual(res[1]["report"]["release_num"], 200)
+                self.assertEqual(res[2]["report"]["crs"], "EPSG:4326")
+
+                # Combined STAC export works across Google + Wayback reports from the same batch
+                stac_dir = tmp_path / "mixed_stac"
+                stac_rep = gehi.export_stac(
+                    [r["report"] for r in res],
+                    stac_dir,
+                    collection_id="mixed-batch",
+                    overwrite=True,
+                )
+                self.assertEqual(stac_rep["item_count"], 3)
+                self.assertTrue((stac_dir / "collection.json").is_file())
+
+                # Second call with resume=True skips all 3 tasks idempotently with 0 new tile requests
+                ge_before = sum(self.ge_server.request_counts.values())
+                wb_before = sum(self.wb_server.request_counts.values())
+                resumed = client.download_batch(
+                    mixed_tasks, job_dir=job_dir, pack="tif", resume=True
+                )
+                self.assertEqual(len(resumed), 3)
+                self.assertEqual(
+                    [r["id"] for r in resumed], ["t-google-1", "t-wayback-1", "t-google-2"]
+                )
+                for r in resumed:
+                    self.assertIsNone(r.get("error"))
+                self.assertEqual(sum(self.ge_server.request_counts.values()), ge_before)
+                self.assertEqual(sum(self.wb_server.request_counts.values()), wb_before)
 
 
 class TestExamplesContract(unittest.TestCase):

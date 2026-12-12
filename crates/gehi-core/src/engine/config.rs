@@ -285,6 +285,7 @@ pub enum ImagerySource {
     #[default]
     GoogleEarth,
     EsriWayback,
+    All,
 }
 
 impl ImagerySource {
@@ -292,6 +293,7 @@ impl ImagerySource {
         match self {
             Self::GoogleEarth => "google_earth",
             Self::EsriWayback => "esri_wayback",
+            Self::All => "all",
         }
     }
 }

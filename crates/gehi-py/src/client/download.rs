@@ -54,6 +54,7 @@ impl PyClient {
         overviews: bool,
         cog: bool,
         max_raster_mb: Option<u64>,
+        stac_json: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let parsed_aoi = parse_aoi(py, aoi)?;
         let target_date = parse_optional_date(py, Some(date))?;
@@ -62,6 +63,7 @@ impl PyClient {
         let resample = parse_resample_mode(py, resample_mode)?;
         let bigtiff_mode = parse_bigtiff(py, bigtiff)?;
         let (write_provenance, provenance_path) = parse_provenance_arg(py, provenance_json)?;
+        let (write_stac, stac_path_opt) = parse_provenance_arg(py, stac_json)?;
         let src = parse_source(py, source)?;
         let pack_fmt = parse_pack_format(py, pack)?;
 
@@ -140,11 +142,33 @@ impl PyClient {
                     None
                 };
 
+                let stac_written = if write_stac || stac_path_opt.is_some() {
+                    let stac_dest = stac_path_opt
+                        .clone()
+                        .unwrap_or_else(|| report.out_path.with_extension("stac.json"));
+                    let item_id = report
+                        .out_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("gehi_item");
+                    let item_in = gehi_core::export::StacItemInput::from_download_report(
+                        item_id, &report, cog,
+                    );
+                    let rep = gehi_core::export::write_stac_item(&item_in, &stac_dest, overwrite)
+                        .map_err(|e| to_py_err(py, e))?;
+                    Some(rep.path)
+                } else {
+                    None
+                };
+
                 let py_rep = to_py_via_serde(py, &report)?;
-                if let Some(cr) = cog_report
-                    && let Ok(d) = py_rep.cast::<PyDict>()
-                {
-                    d.set_item("cog", to_py_via_serde(py, &cr)?)?;
+                if let Ok(d) = py_rep.cast::<PyDict>() {
+                    if let Some(cr) = cog_report {
+                        d.set_item("cog", to_py_via_serde(py, &cr)?)?;
+                    }
+                    if let Some(sp) = stac_written {
+                        d.set_item("stac_path", sp.to_string_lossy().as_ref())?;
+                    }
                 }
                 Ok(py_rep)
             }
@@ -216,23 +240,33 @@ impl PyClient {
             }
             (ProviderSource::Wayback, PackFormat::Tif) => {
                 let wb = self.get_wayback(py)?;
+                let eng_cfg = self.get_engine(py)?.config().clone();
                 let out_clone = out_path.clone();
+                let wb_opts = gehi_core::provider::WaybackDownloadOptions {
+                    compression: comp,
+                    jpeg_passthrough: jpeg_passthrough && !overviews && !cog,
+                    alpha,
+                    clip_aoi,
+                    bigtiff: bigtiff_mode,
+                    world_file,
+                    preview_png,
+                    write_provenance,
+                    provenance_path,
+                    target_crs,
+                    gdalwarp_bin: eng_cfg.gdalwarp_bin.clone(),
+                    max_raster_bytes: max_raster_mb
+                        .map(|mb| mb.saturating_mul(1024 * 1024))
+                        .unwrap_or(eng_cfg.max_raster_bytes),
+                    overwrite,
+                    ..gehi_core::provider::WaybackDownloadOptions::default()
+                };
                 let report = self.block_on_cancellable(py, cancel, callback_err, async move {
                     let releases = wb.fetch_releases(false).await?;
                     let rel =
                         select_wayback_release(&releases, target_date, policy, max_date_diff_days)?
                             .clone();
-                    wb.download_geotiff(
-                        &parsed_aoi,
-                        zoom,
-                        &rel,
-                        &out_clone,
-                        comp,
-                        alpha,
-                        clip_aoi,
-                        overwrite,
-                    )
-                    .await
+                    wb.download_geotiff_with_options(&parsed_aoi, zoom, &rel, &out_clone, &wb_opts)
+                        .await
                 })?;
 
                 let cog_report = if overviews || cog {
@@ -252,12 +286,34 @@ impl PyClient {
                     None
                 };
 
+                let stac_written = if write_stac || stac_path_opt.is_some() {
+                    let stac_dest = stac_path_opt
+                        .clone()
+                        .unwrap_or_else(|| report.path.with_extension("stac.json"));
+                    let item_id = report
+                        .path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("gehi_wayback_item");
+                    let item_in = gehi_core::export::StacItemInput::from_wayback_report(
+                        item_id, &report, cog,
+                    );
+                    let rep = gehi_core::export::write_stac_item(&item_in, &stac_dest, overwrite)
+                        .map_err(|e| to_py_err(py, e))?;
+                    Some(rep.path)
+                } else {
+                    None
+                };
+
                 let py_rep = to_py_via_serde(py, &report)?;
                 if let Ok(d) = py_rep.cast::<PyDict>() {
                     d.set_item("out_path", report.path.to_string_lossy().as_ref())?;
                     d.set_item("source", "wayback")?;
                     if let Some(cr) = cog_report {
                         d.set_item("cog", to_py_via_serde(py, &cr)?)?;
+                    }
+                    if let Some(sp) = stac_written {
+                        d.set_item("stac_path", sp.to_string_lossy().as_ref())?;
                     }
                 }
                 Ok(py_rep)
@@ -454,11 +510,22 @@ impl PyClient {
                 _ => None,
             };
 
+            let task_source = match dict.get_item("source")? {
+                Some(v) if !v.is_none() => match parse_source(py, v.extract::<String>()?.as_str())?
+                {
+                    ProviderSource::Wayback => gehi_core::ImagerySource::EsriWayback,
+                    ProviderSource::Google => gehi_core::ImagerySource::GoogleEarth,
+                    ProviderSource::All => gehi_core::ImagerySource::All,
+                },
+                _ => gehi_core::ImagerySource::GoogleEarth,
+            };
+
             batch_tasks.push(BatchDownloadTask {
                 id,
                 aoi: parsed_aoi,
                 zoom,
                 out_path,
+                source: task_source,
                 options: DownloadOptions {
                     target_date,
                     match_policy: policy,
@@ -496,46 +563,353 @@ impl PyClient {
 
         match pack_fmt {
             PackFormat::Tif => {
-                let batch_opts = BatchOptions {
-                    max_active_tasks: max_active_tasks.clamp(1, 32),
-                    max_ram_bytes: max_ram_mb.max(1).saturating_mul(1024 * 1024),
-                    job_dir,
-                    retry_only_retryable,
-                };
+                let has_wayback = batch_tasks
+                    .iter()
+                    .any(|t| t.source == gehi_core::ImagerySource::EsriWayback);
+                if !has_wayback {
+                    let batch_opts = BatchOptions {
+                        max_active_tasks: max_active_tasks.clamp(1, 32),
+                        max_ram_bytes: max_ram_mb.max(1).saturating_mul(1024 * 1024),
+                        job_dir,
+                        retry_only_retryable,
+                    };
+                    let task_meta: Vec<(gehi_core::Compression, gehi_core::BigTiffMode)> =
+                        batch_tasks
+                            .iter()
+                            .map(|t| (t.options.compression, t.options.bigtiff))
+                            .collect();
+                    let cancel_for_fut = Arc::clone(&cancel);
+                    let results =
+                        self.block_on_cancellable(py, cancel, callback_err, async move {
+                            engine
+                                .download_batch_with_options(
+                                    batch_tasks,
+                                    &batch_opts,
+                                    Some(cancel_for_fut),
+                                    progress,
+                                )
+                                .await
+                        })?;
+
+                    if overviews || cog {
+                        for (res, (comp, bigtiff_mode)) in results.iter().zip(task_meta.iter()) {
+                            if res.report.is_some() && res.out_path.is_file() {
+                                let cog_opts = CogOptions {
+                                    compression: *comp,
+                                    bigtiff: *bigtiff_mode,
+                                    overwrite: true,
+                                    force_pure_rust: overviews && !cog,
+                                    ..CogOptions::default()
+                                };
+                                let p = res.out_path.clone();
+                                py.detach(move || build_cog_or_overviews(&p, &p, &cog_opts))
+                                    .map_err(|e| to_py_err(py, e))?;
+                            }
+                        }
+                    }
+
+                    return to_py_via_serde(py, &results);
+                }
+
+                // Mixed or pure-Wayback GeoTIFF batch: dispatch Google and Wayback tasks by
+                // task.source while preserving input order and sharing JobLedger / overviews / COG.
+                let total_tasks = batch_tasks.len();
+                let mut google_indices = Vec::new();
+                let mut google_tasks = Vec::new();
+                let mut wayback_indices = Vec::new();
+                let mut wayback_tasks = Vec::new();
                 let task_meta: Vec<(gehi_core::Compression, gehi_core::BigTiffMode)> = batch_tasks
                     .iter()
                     .map(|t| (t.options.compression, t.options.bigtiff))
                     .collect();
+                for (idx, task) in batch_tasks.into_iter().enumerate() {
+                    if task.source == gehi_core::ImagerySource::EsriWayback {
+                        wayback_indices.push(idx);
+                        wayback_tasks.push(task);
+                    } else {
+                        google_indices.push(idx);
+                        google_tasks.push(task);
+                    }
+                }
+
+                let wb = self.get_wayback(py)?;
+                let eng_cfg = engine.config().clone();
+                let job_dir_wb = job_dir.clone();
+                let max_conc = max_active_tasks.clamp(1, 32);
+                let batch_opts = BatchOptions {
+                    max_active_tasks: max_conc,
+                    max_ram_bytes: max_ram_mb.max(1).saturating_mul(1024 * 1024),
+                    job_dir,
+                    retry_only_retryable,
+                };
                 let cancel_for_fut = Arc::clone(&cancel);
-                let results = self.block_on_cancellable(py, cancel, callback_err, async move {
-                    engine
-                        .download_batch_with_options(
-                            batch_tasks,
-                            &batch_opts,
-                            Some(cancel_for_fut),
-                            progress,
-                        )
-                        .await
-                })?;
+
+                let merged_json: Vec<serde_json::Value> =
+                    self.block_on_cancellable(py, cancel, callback_err, async move {
+                        let mut ordered: Vec<Option<serde_json::Value>> = vec![None; total_tasks];
+
+                        if !google_tasks.is_empty() {
+                            let g_res = engine
+                                .download_batch_with_options(
+                                    google_tasks,
+                                    &batch_opts,
+                                    Some(Arc::clone(&cancel_for_fut)),
+                                    progress,
+                                )
+                                .await?;
+                            for (orig_idx, item) in google_indices.into_iter().zip(g_res) {
+                                let mut v = serde_json::to_value(&item).map_err(|e| {
+                                    CoreGehiError::io(format!(
+                                        "Failed to serialize batch result: {e}"
+                                    ))
+                                })?;
+                                if let Some(obj) = v.as_object_mut() {
+                                    obj.insert(
+                                        "source".to_owned(),
+                                        serde_json::Value::String("google".to_owned()),
+                                    );
+                                }
+                                ordered[orig_idx] = Some(v);
+                            }
+                        }
+
+                        if !wayback_tasks.is_empty() {
+                            let mut ledger = match job_dir_wb.as_ref() {
+                                Some(dir) => Some(gehi_core::JobLedger::open(dir)?),
+                                None => None,
+                            };
+                            let mut pending = Vec::new();
+                            for (orig_idx, task) in wayback_indices.into_iter().zip(wayback_tasks) {
+                                if let Some(ref led) = ledger
+                                    && let Some(prev) = led.get(&task.id)
+                                {
+                                    if prev.status == gehi_core::TaskLedgerStatus::Done
+                                        && std::fs::metadata(&task.out_path)
+                                            .is_ok_and(|m| m.len() > 0)
+                                    {
+                                        ordered[orig_idx] = Some(serde_json::json!({
+                                            "id": task.id,
+                                            "source": "wayback",
+                                            "out_path": task.out_path,
+                                            "report": serde_json::Value::Null,
+                                            "error": serde_json::Value::Null,
+                                        }));
+                                        continue;
+                                    }
+                                    if retry_only_retryable
+                                        && prev.status == gehi_core::TaskLedgerStatus::Failed
+                                        && !prev.retryable
+                                    {
+                                        let err = CoreGehiError::invalid_input(
+                                            prev.error_message.clone().unwrap_or_else(|| {
+                                                "Skipped non-retryable failed task".to_owned()
+                                            }),
+                                        );
+                                        ordered[orig_idx] = Some(serde_json::json!({
+                                            "id": task.id,
+                                            "source": "wayback",
+                                            "out_path": task.out_path,
+                                            "report": serde_json::Value::Null,
+                                            "error": err,
+                                        }));
+                                        continue;
+                                    }
+                                }
+                                pending.push((orig_idx, task));
+                            }
+
+                            if !pending.is_empty() {
+                                let releases = wb.fetch_releases(false).await?;
+                                let mut runnable = Vec::new();
+                                let mut prefetch_reqs = Vec::new();
+                                for (orig_idx, task) in pending {
+                                    match select_wayback_release(
+                                        &releases,
+                                        task.options.target_date,
+                                        task.options.match_policy,
+                                        task.options.max_date_diff_days,
+                                    ) {
+                                        Ok(rel) => {
+                                            let z =
+                                                task.zoom.min(gehi_core::provider::WAYBACK_MAX_ZOOM);
+                                            if let Ok(tiles) =
+                                                gehi_core::provider::aoi_to_xyz_tiles(&task.aoi, z)
+                                            {
+                                                for tile in tiles {
+                                                    prefetch_reqs.push((rel.clone(), tile));
+                                                }
+                                            }
+                                            runnable.push((orig_idx, task, rel.clone()));
+                                        }
+                                        Err(err) => {
+                                            if let Some(ref mut led) = ledger {
+                                                let _ = led.record(gehi_core::JobLedgerEntry {
+                                                    task_id: task.id.clone(),
+                                                    status: gehi_core::TaskLedgerStatus::Failed,
+                                                    out_path: task.out_path.clone(),
+                                                    error_code: Some(err.code),
+                                                    error_message: Some(err.message.clone()),
+                                                    retryable: err.retryable,
+                                                    provenance: None,
+                                                    updated_at_utc: String::new(),
+                                                });
+                                            }
+                                            ordered[orig_idx] = Some(serde_json::json!({
+                                                "id": task.id,
+                                                "source": "wayback",
+                                                "out_path": task.out_path,
+                                                "report": serde_json::Value::Null,
+                                                "error": err,
+                                            }));
+                                        }
+                                    }
+                                }
+
+                                if !runnable.is_empty() {
+                                    let prefetched = Arc::new(
+                                        wb.fetch_unique_tiles_map(&prefetch_reqs, true).await?,
+                                    );
+                                    let mut js = tokio::task::JoinSet::new();
+                                    let mut iter = runnable.into_iter();
+                                    let spawn_wb = |js: &mut tokio::task::JoinSet<_>,
+                                                    orig_idx: usize,
+                                                    task: BatchDownloadTask,
+                                                    rel: gehi_core::provider::WaybackRelease| {
+                                        let wb = Arc::clone(&wb);
+                                        let prefetched = Arc::clone(&prefetched);
+                                        let gdalwarp_bin = eng_cfg.gdalwarp_bin.clone();
+                                        let default_max = eng_cfg.max_raster_bytes;
+                                        js.spawn(async move {
+                                            let wb_opts = gehi_core::provider::WaybackDownloadOptions {
+                                                compression: task.options.compression,
+                                                jpeg_passthrough: task.options.jpeg_passthrough,
+                                                alpha: task.options.alpha,
+                                                clip_aoi: task.options.clip_to_aoi,
+                                                bigtiff: task.options.bigtiff,
+                                                world_file: task.options.world_file,
+                                                preview_png: task.options.preview_png.clone(),
+                                                preview_max_edge: task.options.preview_max_edge,
+                                                write_provenance: task.options.write_provenance,
+                                                provenance_path: task.options.provenance_path.clone(),
+                                                target_crs: task.options.target_crs.clone(),
+                                                gdalwarp_bin,
+                                                max_raster_bytes: task
+                                                    .options
+                                                    .max_raster_bytes
+                                                    .unwrap_or(default_max),
+                                                overwrite: task.options.overwrite,
+                                            };
+                                            let res = wb
+                                                .download_geotiff_with_prefetched(
+                                                    &task.aoi,
+                                                    task.zoom
+                                                        .min(gehi_core::provider::WAYBACK_MAX_ZOOM),
+                                                    &rel,
+                                                    &task.out_path,
+                                                    &wb_opts,
+                                                    Some(&prefetched),
+                                                )
+                                                .await;
+                                            (orig_idx, task.id, task.out_path, res)
+                                        });
+                                    };
+
+                                    for _ in 0..max_conc {
+                                        if let Some((oi, t, r)) = iter.next() {
+                                            spawn_wb(&mut js, oi, t, r);
+                                        }
+                                    }
+
+                                    while let Some(joined) = js.join_next().await {
+                                        if let Some((oi, t, r)) = iter.next() {
+                                            spawn_wb(&mut js, oi, t, r);
+                                        }
+                                        let (orig_idx, task_id, out_path, outcome) =
+                                            joined.map_err(|e| {
+                                                CoreGehiError::io(format!(
+                                                    "Wayback batch task join failure: {e}"
+                                                ))
+                                            })?;
+                                        match outcome {
+                                            Ok(wrep) => {
+                                                if let Some(ref mut led) = ledger {
+                                                    let _ = led.record(gehi_core::JobLedgerEntry {
+                                                        task_id: task_id.clone(),
+                                                        status: gehi_core::TaskLedgerStatus::Done,
+                                                        out_path: out_path.clone(),
+                                                        error_code: None,
+                                                        error_message: None,
+                                                        retryable: false,
+                                                        provenance: None,
+                                                        updated_at_utc: String::new(),
+                                                    });
+                                                }
+                                                ordered[orig_idx] = Some(serde_json::json!({
+                                                    "id": task_id,
+                                                    "source": "wayback",
+                                                    "out_path": out_path,
+                                                    "report": wrep,
+                                                    "error": serde_json::Value::Null,
+                                                }));
+                                            }
+                                            Err(err) => {
+                                                if let Some(ref mut led) = ledger {
+                                                    let _ = led.record(gehi_core::JobLedgerEntry {
+                                                        task_id: task_id.clone(),
+                                                        status: gehi_core::TaskLedgerStatus::Failed,
+                                                        out_path: out_path.clone(),
+                                                        error_code: Some(err.code),
+                                                        error_message: Some(err.message.clone()),
+                                                        retryable: err.retryable,
+                                                        provenance: None,
+                                                        updated_at_utc: String::new(),
+                                                    });
+                                                }
+                                                ordered[orig_idx] = Some(serde_json::json!({
+                                                    "id": task_id,
+                                                    "source": "wayback",
+                                                    "out_path": out_path,
+                                                    "report": serde_json::Value::Null,
+                                                    "error": err,
+                                                }));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref led) = ledger {
+                                let _ = led.write_failure_reports();
+                            }
+                        }
+
+                        Ok(ordered.into_iter().flatten().collect())
+                    })?;
 
                 if overviews || cog {
-                    for (res, (comp, bigtiff_mode)) in results.iter().zip(task_meta.iter()) {
-                        if res.report.is_some() && res.out_path.is_file() {
-                            let cog_opts = CogOptions {
-                                compression: *comp,
-                                bigtiff: *bigtiff_mode,
-                                overwrite: true,
-                                force_pure_rust: overviews && !cog,
-                                ..CogOptions::default()
-                            };
-                            let p = res.out_path.clone();
-                            py.detach(move || build_cog_or_overviews(&p, &p, &cog_opts))
-                                .map_err(|e| to_py_err(py, e))?;
+                    for (item, (comp, bigtiff_mode)) in merged_json.iter().zip(task_meta.iter()) {
+                        let has_err = item.get("error").is_some_and(|v| !v.is_null());
+                        let has_rep = item.get("report").is_some_and(|v| !v.is_null());
+                        if !has_err
+                            && has_rep
+                            && let Some(p_str) = item.get("out_path").and_then(|v| v.as_str())
+                        {
+                            let p = PathBuf::from(p_str);
+                            if p.is_file() {
+                                let cog_opts = CogOptions {
+                                    compression: *comp,
+                                    bigtiff: *bigtiff_mode,
+                                    overwrite: true,
+                                    force_pure_rust: overviews && !cog,
+                                    ..CogOptions::default()
+                                };
+                                py.detach(move || build_cog_or_overviews(&p, &p, &cog_opts))
+                                    .map_err(|e| to_py_err(py, e))?;
+                            }
                         }
                     }
                 }
 
-                to_py_via_serde(py, &results)
+                to_py_via_serde(py, &merged_json)
             }
             PackFormat::Gpkg => {
                 let batch_opts = BatchOptions {
@@ -612,16 +986,55 @@ impl PyClient {
         max_date_diff_days: Option<u32>,
         format_template: Option<String>,
         progress_cb: Option<&Bound<'_, PyAny>>,
+        source: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         let parsed_aoi = parse_aoi(py, aoi)?;
         let target_date = parse_optional_date(py, Some(date))?;
         let policy = parse_match_policy(py, match_policy)?;
+        let src = parse_source(py, source)?;
         if let Some(ref tmpl) = format_template {
             validate_template_safety(py, tmpl)?;
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
         let callback_err: Arc<Mutex<Option<PyErr>>> = Arc::new(Mutex::new(None));
+
+        if src == ProviderSource::All {
+            return Err(to_py_err(
+                py,
+                CoreGehiError::invalid_input(
+                    "dump_tiles() requires a single source ('google' or 'wayback'), not 'all'",
+                ),
+            ));
+        }
+
+        if src == ProviderSource::Wayback {
+            let wb = self.get_wayback(py)?;
+            let eng_cfg = self.get_engine(py)?.config().clone();
+            let eff_max = if force_no_limit {
+                None
+            } else {
+                max_tiles.or(eng_cfg.default_max_tiles)
+            };
+            let report = self.block_on_cancellable(py, cancel, callback_err, async move {
+                let releases = wb.fetch_releases(false).await?;
+                let rel =
+                    select_wayback_release(&releases, target_date, policy, max_date_diff_days)?
+                        .clone();
+                wb.dump_tiles(
+                    &parsed_aoi,
+                    zoom,
+                    &rel,
+                    &out_dir,
+                    format_template.as_deref(),
+                    write_manifest,
+                    eff_max,
+                )
+                .await
+            })?;
+            return to_py_via_serde(py, &report);
+        }
+
         let progress = build_progress_callback(
             py,
             progress_cb,

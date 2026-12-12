@@ -3,9 +3,10 @@ pub mod wayback;
 pub use wayback::{
     EPSG_3857_GEO_KEY_DIRECTORY, GeoCrs, WAYBACK_CONFIG_URL, WAYBACK_MAX_ZOOM,
     WAYBACK_TILEMAP_BASE_URL, WEB_MERCATOR_HALF_WORLD, WEB_MERCATOR_MAX_LAT,
-    WEB_MERCATOR_WORLD_SPAN, WaybackClient, WaybackDateCoverage, WaybackDownloadReport,
-    WaybackRelease, WaybackTile, aoi_to_xyz_tiles, epsg3857_to_lon_lat, lon_lat_to_epsg3857,
-    lon_lat_to_xyz, parse_wayback_config_json, select_wayback_release, write_wayback_geotiff,
+    WEB_MERCATOR_WORLD_SPAN, WaybackClient, WaybackDateCoverage, WaybackDownloadOptions,
+    WaybackDownloadReport, WaybackPlanReport, WaybackRasterBuffer, WaybackRelease, WaybackTile,
+    aoi_to_xyz_tiles, epsg3857_to_lon_lat, lon_lat_to_epsg3857, lon_lat_to_xyz,
+    parse_wayback_config_json, select_wayback_release, write_wayback_geotiff,
     xyz_to_epsg3857_bounds, xyz_to_wgs84_bounds,
 };
 
@@ -39,8 +40,8 @@ impl FromStr for ImagerySource {
 
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "google" | "ge" | "keyhole" => Ok(Self::Google),
-            "wayback" | "esri" => Ok(Self::Wayback),
+            "google" | "google_earth" | "ge" | "keyhole" => Ok(Self::Google),
+            "wayback" | "esri_wayback" | "esri" => Ok(Self::Wayback),
             "all" | "both" => Ok(Self::All),
             other => Err(GehiError::invalid_input(format!(
                 "Unknown imagery source '{other}'; expected 'google', 'wayback', or 'all'"

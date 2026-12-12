@@ -1,17 +1,22 @@
 mod client;
 mod geotiff;
+mod grid;
 mod math;
+mod ops;
+mod writer;
 
 pub use client::{WaybackClient, parse_wayback_config_json};
-pub use geotiff::write_wayback_geotiff;
 pub use math::{
     aoi_to_xyz_tiles, epsg3857_to_lon_lat, lon_lat_to_epsg3857, lon_lat_to_xyz,
     xyz_to_epsg3857_bounds, xyz_to_wgs84_bounds,
 };
+pub use writer::write_wayback_geotiff;
 
 use crate::engine::DateMatchPolicy;
 use crate::error::{GehiError, Result};
-use crate::raster::EPSG_4326_GEO_KEY_DIRECTORY;
+use crate::raster::{
+    BigTiffMode, Compression, DEFAULT_MAX_RASTER_BYTES, EPSG_4326_GEO_KEY_DIRECTORY,
+};
 use crate::tile::{BBox, PackedDate};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -145,7 +150,92 @@ pub struct WaybackDateCoverage {
     pub coverage_ratio: f64,
 }
 
-/// Summary report returned after atomically writing a native `EPSG:3857` Wayback GeoTIFF.
+/// Options for [`WaybackClient::download_geotiff_with_options`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WaybackDownloadOptions {
+    pub compression: Compression,
+    /// When `true` (default) and no pixel-modifying options (`alpha`, `clip_aoi`, `preview_png`,
+    /// `target_crs`) are active, writes raw validated 256×256 JPEG tiles directly into a
+    /// tile-aligned native `EPSG:3857` GeoTIFF with zero decode and zero re-encoding.
+    pub jpeg_passthrough: bool,
+    pub alpha: bool,
+    pub clip_aoi: bool,
+    pub bigtiff: BigTiffMode,
+    pub world_file: bool,
+    pub preview_png: Option<PathBuf>,
+    pub preview_max_edge: u32,
+    pub write_provenance: bool,
+    pub provenance_path: Option<PathBuf>,
+    pub target_crs: Option<String>,
+    pub gdalwarp_bin: Option<PathBuf>,
+    pub max_raster_bytes: u64,
+    pub overwrite: bool,
+}
+
+impl Default for WaybackDownloadOptions {
+    fn default() -> Self {
+        Self {
+            compression: Compression::Deflate,
+            jpeg_passthrough: true,
+            alpha: false,
+            clip_aoi: false,
+            bigtiff: BigTiffMode::Auto,
+            world_file: false,
+            preview_png: None,
+            preview_max_edge: 1024,
+            write_provenance: false,
+            provenance_path: None,
+            target_crs: None,
+            gdalwarp_bin: None,
+            max_raster_bytes: DEFAULT_MAX_RASTER_BYTES,
+            overwrite: false,
+        }
+    }
+}
+
+/// Zero-tile-HTTP dry-run plan returned by [`WaybackClient::plan_download`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaybackPlanReport {
+    pub source: String,
+    pub zoom: u8,
+    pub release_num: u32,
+    pub release_date: String,
+    pub item_title: String,
+    pub target_date: Option<String>,
+    pub match_policy: DateMatchPolicy,
+    pub total_tiles: usize,
+    pub cached_tiles: usize,
+    pub network_tiles: usize,
+    pub estimated_bytes: u64,
+    pub raster_width: u32,
+    pub raster_height: u32,
+    pub pixel_size_m: f64,
+    pub bounds: BBox,
+    pub bounds_wgs84: BBox,
+    pub crs: String,
+    pub budget_exceeded: bool,
+    pub max_tiles: Option<usize>,
+    pub recommended_zoom: Option<u8>,
+}
+
+/// In-memory composited native `EPSG:3857` raster returned by [`WaybackClient::read_array`].
+#[derive(Debug, Clone)]
+pub struct WaybackRasterBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub bands: usize,
+    pub data: Vec<u8>,
+    pub geotransform: [f64; 6],
+    pub bounds: BBox,
+    pub crs: String,
+    pub release_num: u32,
+    pub release_date: String,
+    pub total_tiles: usize,
+    pub resolved_tiles: usize,
+    pub missing_tiles: usize,
+}
+
+/// Summary report returned after atomically writing a native `EPSG:3857` (or reprojected) Wayback GeoTIFF.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaybackDownloadReport {
     pub path: PathBuf,
@@ -160,6 +250,16 @@ pub struct WaybackDownloadReport {
     pub bytes_written: u64,
     pub geotransform: [f64; 6],
     pub crs: String,
+    #[serde(default)]
+    pub effective_compression: String,
+    #[serde(default)]
+    pub grid_snapped_to_tiles: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_file_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_png_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance_path: Option<PathBuf>,
 }
 
 /// Selects the best matching [`WaybackRelease`] according to `target_date`, `policy`, and

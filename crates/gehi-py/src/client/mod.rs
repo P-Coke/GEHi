@@ -709,6 +709,7 @@ impl PyClient {
         max_tiles=None,
         max_date_diff_days=None,
         force_no_limit=false,
+        source="google",
     ))]
     #[allow(clippy::too_many_arguments)]
     fn plan<'py>(
@@ -722,6 +723,7 @@ impl PyClient {
         max_tiles: Option<usize>,
         max_date_diff_days: Option<u32>,
         force_no_limit: bool,
+        source: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.plan_impl(
             py,
@@ -733,6 +735,7 @@ impl PyClient {
             max_tiles,
             max_date_diff_days,
             force_no_limit,
+            source,
         )
     }
 
@@ -766,6 +769,7 @@ impl PyClient {
         overviews=false,
         cog=false,
         max_raster_mb=None,
+        stac_json=None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn download_geotiff<'py>(
@@ -797,6 +801,7 @@ impl PyClient {
         overviews: bool,
         cog: bool,
         max_raster_mb: Option<u64>,
+        stac_json: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.download_geotiff_impl(
             py,
@@ -826,6 +831,7 @@ impl PyClient {
             overviews,
             cog,
             max_raster_mb,
+            stac_json,
         )
     }
 
@@ -932,6 +938,7 @@ impl PyClient {
         max_date_diff_days=None,
         force_no_limit=false,
         max_raster_mb=None,
+        source="google",
     ))]
     #[allow(clippy::too_many_arguments)]
     fn read_array<'py>(
@@ -949,6 +956,7 @@ impl PyClient {
         max_date_diff_days: Option<u32>,
         force_no_limit: bool,
         max_raster_mb: Option<u64>,
+        source: &str,
     ) -> PyResult<(Bound<'py, PyArray3<u8>>, Bound<'py, PyDict>)> {
         self.read_array_impl(
             py,
@@ -964,6 +972,7 @@ impl PyClient {
             max_date_diff_days,
             force_no_limit,
             max_raster_mb,
+            source,
         )
     }
 
@@ -996,6 +1005,7 @@ impl PyClient {
         max_date_diff_days=None,
         format_template=None,
         progress_cb=None,
+        source="google",
     ))]
     #[allow(clippy::too_many_arguments)]
     fn dump_tiles<'py>(
@@ -1013,6 +1023,7 @@ impl PyClient {
         max_date_diff_days: Option<u32>,
         format_template: Option<String>,
         progress_cb: Option<&Bound<'_, PyAny>>,
+        source: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
         self.dump_tiles_impl(
             py,
@@ -1028,6 +1039,7 @@ impl PyClient {
             max_date_diff_days,
             format_template,
             progress_cb,
+            source,
         )
     }
 

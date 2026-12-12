@@ -920,6 +920,7 @@ async fn batch_geotiff_continuous_sliding_window_max_overlap_dedups_and_complete
         aoi,
         zoom: 3,
         out_path: out_dir.join(format!("{id}.tif")),
+        source: gehi_core::ImagerySource::GoogleEarth,
         options: DownloadOptions {
             target_date: Some(date),
             match_policy: DateMatchPolicy::Exact,
@@ -988,4 +989,280 @@ async fn batch_geotiff_continuous_sliding_window_max_overlap_dedups_and_complete
         assert_eq!(entry.status, TaskLedgerStatus::Done);
         assert!(entry.provenance.is_some());
     }
+}
+
+#[tokio::test]
+async fn test_effective_compression_and_snapping_reported_explicitly() {
+    let key: Vec<u8> = (0..1024).map(|i| ((i * 19 + 11) % 251) as u8).collect();
+    let ks = Keystream::from_key(&key).unwrap();
+    let qv = 880u32;
+    let d1 = PackedDate::from_ymd(2024, 6, 15).unwrap();
+    let tile = KeyholeTile::from_path("0120").unwrap();
+    let nodes = vec![MockNodeSpec {
+        path: tile.path.clone(),
+        cache_node_epoch: qv,
+        dated: vec![MockDatedEntry {
+            date: d1,
+            epoch: 20,
+            provider: 1,
+        }],
+    }];
+    let root_pkt = build_mock_packet(&ks, qv, &nodes);
+    let dbroot = build_mock_dbroot(&key, qv, &[(1, "Maxar Technologies")]);
+    let jpeg_1 = encrypt_with_keystream(&ks, &make_solid_jpeg([40, 180, 90]));
+
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/dbRoot.v5?db=tm&hl=en&gl=us&output=proto".to_owned(),
+        dbroot,
+    );
+    routes.insert(format!("/flatfile?db=tm&qp-0-q.{qv}"), root_pkt);
+    routes.insert(
+        format!("/flatfile?db=tm&f1-{}-i.20-{}", tile.path, d1.to_hex()),
+        jpeg_1,
+    );
+
+    let server = start_mock_server(routes).await;
+    let tmp = TempDir::new().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let engine = test_engine(&server.base_url, &cache_dir, CacheMode::Full);
+
+    let b = tile.bounds();
+    let dx = (b.east - b.west) * 0.1;
+    let dy = (b.north - b.south) * 0.1;
+    let aoi =
+        Aoi::from_bbox(BBox::new(b.west + dx, b.south + dy, b.east - dx, b.north - dy).unwrap());
+
+    // 1. Default options -> jpeg_passthrough active and grid_snapped_to_tiles = true.
+    let pt_path = tmp.path().join("passthrough.tif");
+    let pt_rep = engine
+        .download_geotiff(
+            &aoi,
+            3,
+            &pt_path,
+            &DownloadOptions {
+                target_date: Some(d1),
+                match_policy: DateMatchPolicy::Exact,
+                write_provenance: true,
+                overwrite: true,
+                ..DownloadOptions::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pt_rep.effective_compression, "jpeg_passthrough");
+    assert!(pt_rep.grid_snapped_to_tiles);
+    assert_eq!(pt_rep.provenance.effective_compression, "jpeg_passthrough");
+    assert!(pt_rep.provenance.grid_snapped_to_tiles);
+
+    // 2. Enabling alpha forces automatic fallback from jpeg_passthrough -> deflate & grid_snapped_to_tiles = false.
+    let alpha_path = tmp.path().join("alpha_fallback.tif");
+    let alpha_rep = engine
+        .download_geotiff(
+            &aoi,
+            3,
+            &alpha_path,
+            &DownloadOptions {
+                target_date: Some(d1),
+                match_policy: DateMatchPolicy::Exact,
+                alpha: true,
+                write_provenance: true,
+                overwrite: true,
+                ..DownloadOptions::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(alpha_rep.effective_compression, "deflate");
+    assert!(!alpha_rep.grid_snapped_to_tiles);
+    assert_eq!(alpha_rep.provenance.effective_compression, "deflate");
+    assert!(!alpha_rep.provenance.grid_snapped_to_tiles);
+}
+
+#[test]
+fn test_latest_n_and_dual_source_fallback_selection() {
+    use gehi_core::{
+        CatalogEntry, CatalogFeatureSummary, CatalogReport, FeatureSelectionRule, ImagerySource,
+        SelectionRule, WindowPick, compile_selection, compile_selection_with_preferred_source,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let f1 = FeatureSpec::new("f1", Aoi::from_bbox(BBox::new(0.0, 0.0, 1.0, 1.0).unwrap()));
+    let f2 = FeatureSpec::new("f2", Aoi::from_bbox(BBox::new(2.0, 0.0, 3.0, 1.0).unwrap()));
+    let features = vec![f1, f2];
+
+    let make_entry = |fid: &str, src: ImagerySource, iso: &str, cov: f64| {
+        let pd = PackedDate::parse_iso(iso).unwrap();
+        CatalogEntry {
+            feature_id: fid.to_owned(),
+            source: src,
+            date: iso.to_owned(),
+            packed_date: pd,
+            year: pd.year() as u16,
+            month: pd.month() as u8,
+            provider_id: 1,
+            provider_name: "Test".to_owned(),
+            coverage_ratio: cov,
+            exact_tiles: 10,
+            total_tiles: 10,
+            zoom: 16,
+            select: false,
+        }
+    };
+
+    let mut google_cat = CatalogReport {
+        source: ImagerySource::GoogleEarth,
+        zoom: 16,
+        feature_count: 2,
+        total_tiles_unique: 20,
+        qp_requests_http: 1,
+        qp_cache_hits: 0,
+        features: vec![
+            CatalogFeatureSummary {
+                feature_id: "f1".into(),
+                total_tiles: 10,
+                dates_available: 3,
+                best_coverage_ratio: 1.0,
+            },
+            CatalogFeatureSummary {
+                feature_id: "f2".into(),
+                total_tiles: 10,
+                dates_available: 0,
+                best_coverage_ratio: 0.0,
+            },
+        ],
+        entries: vec![
+            make_entry("f1", ImagerySource::GoogleEarth, "2024-06-01", 1.0),
+            make_entry("f1", ImagerySource::GoogleEarth, "2023-05-01", 0.9),
+            make_entry("f1", ImagerySource::GoogleEarth, "2022-04-01", 0.4), // below 0.8
+        ],
+    };
+
+    let wayback_cat = CatalogReport {
+        source: ImagerySource::EsriWayback,
+        zoom: 16,
+        feature_count: 2,
+        total_tiles_unique: 20,
+        qp_requests_http: 0,
+        qp_cache_hits: 0,
+        features: vec![
+            CatalogFeatureSummary {
+                feature_id: "f1".into(),
+                total_tiles: 10,
+                dates_available: 1,
+                best_coverage_ratio: 1.0,
+            },
+            CatalogFeatureSummary {
+                feature_id: "f2".into(),
+                total_tiles: 10,
+                dates_available: 2,
+                best_coverage_ratio: 1.0,
+            },
+        ],
+        entries: vec![
+            make_entry("f1", ImagerySource::EsriWayback, "2024-01-15", 1.0),
+            make_entry("f2", ImagerySource::EsriWayback, "2024-07-01", 1.0),
+            make_entry("f2", ImagerySource::EsriWayback, "2023-08-01", 1.0),
+        ],
+    };
+
+    google_cat.merge(wayback_cat);
+    assert_eq!(google_cat.source, ImagerySource::All);
+
+    // 1. LatestN { n: 2, min_coverage: 0.8 }:
+    //    - f1 gets 2 Google dates (2024-06-01, 2023-05-01; 2022-04-01 filtered out by cov<0.8)
+    //    - f2 has 0 Google dates -> automatically falls back to 2 Wayback dates!
+    let rules = vec![FeatureSelectionRule::global(SelectionRule::LatestN {
+        n: 2,
+        min_coverage: 0.8,
+    })];
+    let tasks = compile_selection(
+        &google_cat,
+        &features,
+        &rules,
+        tmp.path(),
+        &DownloadOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(tasks.len(), 4);
+    let f1_tasks: Vec<_> = tasks.iter().filter(|t| t.id.starts_with("f1@")).collect();
+    let f2_tasks: Vec<_> = tasks.iter().filter(|t| t.id.starts_with("f2@")).collect();
+    assert_eq!(f1_tasks.len(), 2);
+    assert!(
+        f1_tasks
+            .iter()
+            .all(|t| t.source == ImagerySource::GoogleEarth)
+    );
+    assert_eq!(f2_tasks.len(), 2);
+    assert!(
+        f2_tasks
+            .iter()
+            .all(|t| t.source == ImagerySource::EsriWayback)
+    );
+
+    // 2. LatestN { n: 3, min_coverage: 0.8 } on f1 fills 2 from Google + 1 remaining slot from Wayback!
+    let fill_rules = vec![FeatureSelectionRule::for_feature(
+        "f1",
+        SelectionRule::LatestN {
+            n: 3,
+            min_coverage: 0.8,
+        },
+    )];
+    let fill_tasks = compile_selection_with_preferred_source(
+        &google_cat,
+        &features,
+        &fill_rules,
+        tmp.path(),
+        &DownloadOptions::default(),
+        ImagerySource::GoogleEarth,
+    )
+    .unwrap();
+    assert_eq!(fill_tasks.len(), 3);
+    assert_eq!(
+        fill_tasks
+            .iter()
+            .filter(|t| t.source == ImagerySource::GoogleEarth)
+            .count(),
+        2
+    );
+    assert_eq!(
+        fill_tasks
+            .iter()
+            .filter(|t| t.source == ImagerySource::EsriWayback)
+            .count(),
+        1
+    );
+
+    // 3. Yearly rule prefers Google when present (f1 2024 -> Google 2024-06-01), falls back to Wayback (f2 2024 -> Wayback 2024-07-01).
+    let yearly_rules = vec![FeatureSelectionRule::global(SelectionRule::Yearly {
+        from_year: 2024,
+        to_year: 2024,
+        season_from: None,
+        season_to: None,
+        pick: WindowPick::Latest,
+        min_coverage: 0.8,
+    })];
+    let yearly_tasks = compile_selection(
+        &google_cat,
+        &features,
+        &yearly_rules,
+        tmp.path(),
+        &DownloadOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(yearly_tasks.len(), 2);
+    let f1_2024 = yearly_tasks
+        .iter()
+        .find(|t| t.id.starts_with("f1@"))
+        .unwrap();
+    let f2_2024 = yearly_tasks
+        .iter()
+        .find(|t| t.id.starts_with("f2@"))
+        .unwrap();
+    assert_eq!(f1_2024.source, ImagerySource::GoogleEarth);
+    assert_eq!(f2_2024.source, ImagerySource::EsriWayback);
 }

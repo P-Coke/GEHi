@@ -353,6 +353,12 @@ pub async fn exec_download(
         if let Err(e) = check_download_outputs_overwrite(&out_path, &opts) {
             return fail_early(e, warnings);
         }
+        if args.stac
+            && let Err(e) =
+                check_overwrite_safety(&out_path.with_extension("stac.json"), opts.overwrite)
+        {
+            return fail_early(e, warnings);
+        }
 
         let cfg = match build_engine_config(global, warnings, None, args.max_raster_mb) {
             Ok(c) => c,
@@ -405,9 +411,36 @@ pub async fn exec_download(
                         };
                     }
                 };
+                let stac_path = if args.stac {
+                    let stac_dest = report.out_path.with_extension("stac.json");
+                    let item_id = report
+                        .out_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("gehi_item");
+                    let item_in = gehi_core::export::StacItemInput::from_download_report(
+                        item_id, &report, args.cog,
+                    );
+                    match gehi_core::export::write_stac_item(&item_in, &stac_dest, args.overwrite) {
+                        Ok(r) => Some(r.path),
+                        Err(e) => {
+                            return CommandExecution {
+                                result: Err(e),
+                                warnings: std::mem::take(warnings),
+                                metrics,
+                            };
+                        }
+                    }
+                } else {
+                    None
+                };
                 CommandExecution {
                     result: Ok(CommandOutput::DownloadSingle(Box::new(
-                        DownloadSingleOutput { report, cog },
+                        DownloadSingleOutput {
+                            report,
+                            cog,
+                            stac_path,
+                        },
                     ))),
                     warnings: std::mem::take(warnings),
                     metrics,
@@ -451,6 +484,7 @@ pub async fn exec_download(
             zoom: args.zoom,
             out_path,
             options: opts,
+            source: gehi_core::ImagerySource::GoogleEarth,
         });
     }
 
@@ -527,6 +561,12 @@ async fn exec_download_wayback_tif(
         if let Err(e) = check_download_outputs_overwrite(&out_path, base_opts) {
             return fail_early(e, warnings);
         }
+        if args.stac
+            && let Err(e) =
+                check_overwrite_safety(&out_path.with_extension("stac.json"), args.overwrite)
+        {
+            return fail_early(e, warnings);
+        }
 
         let cfg = match build_engine_config(global, warnings, None, args.max_raster_mb) {
             Ok(c) => c,
@@ -549,17 +589,24 @@ async fn exec_download_wayback_tif(
             Ok(r) => r,
             Err(e) => return fail_early(e, warnings),
         };
+        let wb_opts = gehi_core::provider::WaybackDownloadOptions {
+            compression: base_opts.compression,
+            jpeg_passthrough: base_opts.jpeg_passthrough,
+            alpha: base_opts.alpha,
+            clip_aoi: base_opts.clip_to_aoi,
+            bigtiff: base_opts.bigtiff,
+            world_file: base_opts.world_file,
+            preview_png: base_opts.preview_png.clone(),
+            preview_max_edge: base_opts.preview_max_edge,
+            write_provenance: base_opts.write_provenance,
+            provenance_path: base_opts.provenance_path.clone(),
+            target_crs: base_opts.target_crs.clone(),
+            gdalwarp_bin: cfg.gdalwarp_bin.clone(),
+            max_raster_bytes: base_opts.max_raster_bytes.unwrap_or(cfg.max_raster_bytes),
+            overwrite: args.overwrite,
+        };
         let report = match client
-            .download_geotiff(
-                aoi,
-                args.zoom,
-                rel,
-                &out_path,
-                base_opts.compression,
-                base_opts.alpha,
-                base_opts.clip_to_aoi,
-                args.overwrite,
-            )
+            .download_geotiff_with_options(aoi, args.zoom, rel, &out_path, &wb_opts)
             .await
         {
             Ok(r) => r,
@@ -577,12 +624,29 @@ async fn exec_download_wayback_tif(
             Ok(c) => c,
             Err(e) => return fail_early(e, warnings),
         };
+        let stac_path = if args.stac {
+            let stac_dest = report.path.with_extension("stac.json");
+            let item_id = report
+                .path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("gehi_wayback_item");
+            let item_in =
+                gehi_core::export::StacItemInput::from_wayback_report(item_id, &report, args.cog);
+            match gehi_core::export::write_stac_item(&item_in, &stac_dest, args.overwrite) {
+                Ok(r) => Some(r.path),
+                Err(e) => return fail_early(e, warnings),
+            }
+        } else {
+            None
+        };
         return CommandExecution {
             result: Ok(CommandOutput::DownloadWayback(Box::new(
                 DownloadWaybackOutput {
                     source: "wayback".to_owned(),
                     report,
                     cog,
+                    stac_path,
                 },
             ))),
             warnings: std::mem::take(warnings),
@@ -607,6 +671,11 @@ async fn exec_download_wayback_tif(
         if let Err(e) = check_download_outputs_overwrite(&out_path, base_opts) {
             return fail_early(e, warnings);
         }
+    }
+    if args.stac
+        && let Err(e) = check_overwrite_safety(&args.output.join("collection.json"), args.overwrite)
+    {
+        return fail_early(e, warnings);
     }
 
     let cfg = match build_engine_config(global, warnings, None, args.max_raster_mb) {
@@ -651,17 +720,27 @@ async fn exec_download_wayback_tif(
                 continue;
             }
         };
+        let mut wb_opts = gehi_core::provider::WaybackDownloadOptions {
+            compression: base_opts.compression,
+            jpeg_passthrough: base_opts.jpeg_passthrough,
+            alpha: base_opts.alpha,
+            clip_aoi: base_opts.clip_to_aoi,
+            bigtiff: base_opts.bigtiff,
+            world_file: base_opts.world_file,
+            preview_png: None,
+            preview_max_edge: base_opts.preview_max_edge,
+            write_provenance: base_opts.write_provenance,
+            provenance_path: None,
+            target_crs: base_opts.target_crs.clone(),
+            gdalwarp_bin: cfg.gdalwarp_bin.clone(),
+            max_raster_bytes: base_opts.max_raster_bytes.unwrap_or(cfg.max_raster_bytes),
+            overwrite: args.overwrite,
+        };
+        if let Some(ref preview_base) = args.preview_png {
+            wb_opts.preview_png = Some(derive_multi_preview_path(preview_base, label, args.zoom));
+        }
         match client
-            .download_geotiff(
-                aoi,
-                args.zoom,
-                rel,
-                &out_path,
-                base_opts.compression,
-                base_opts.alpha,
-                base_opts.clip_to_aoi,
-                args.overwrite,
-            )
+            .download_geotiff_with_options(aoi, args.zoom, rel, &out_path, &wb_opts)
             .await
         {
             Ok(wrep) => {
@@ -705,12 +784,44 @@ async fn exec_download_wayback_tif(
         }
     }
 
+    let stac_collection_path = if args.stac {
+        let items: Vec<gehi_core::export::StacItemInput> = results
+            .iter()
+            .filter_map(|r| {
+                r.wayback_report.as_ref().map(|wrep| {
+                    gehi_core::export::StacItemInput::from_wayback_report(&r.id, wrep, args.cog)
+                })
+            })
+            .collect();
+        if !items.is_empty() {
+            match gehi_core::export::write_stac_collection(
+                "gehi-wayback-download",
+                "GEHi Wayback Multi-Date Export",
+                "STAC 1.0.0 collection generated by gehi download --source wayback",
+                &items,
+                &args.output,
+                args.overwrite,
+            ) {
+                Ok(rep) => Some(rep.collection_path),
+                Err(e) => {
+                    warnings.push(format!("STAC collection export failed: {}", e.message));
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     CommandExecution {
         result: Ok(CommandOutput::DownloadMulti(MultiDownloadOutput {
             out_dir: Some(args.output.clone()),
             job_dir: None,
             failed_tasks_jsonl: None,
             failed_tasks_csv: None,
+            stac_collection_path,
             total: results.len(),
             succeeded,
             failed,

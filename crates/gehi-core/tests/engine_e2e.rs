@@ -1407,6 +1407,7 @@ async fn e2e_mid_low_level_apis_and_batch_cross_date_reuse() {
             aoi: aoi_p32.clone(),
             zoom: 6,
             out_path: tmp.path().join("batch_2024.tif"),
+            source: gehi_core::ImagerySource::GoogleEarth,
             options: DownloadOptions {
                 target_date: Some(world.d_2024),
                 match_policy: DateMatchPolicy::Exact,
@@ -1419,6 +1420,7 @@ async fn e2e_mid_low_level_apis_and_batch_cross_date_reuse() {
             aoi: aoi_p32.clone(),
             zoom: 6,
             out_path: tmp.path().join("batch_2022.tif"),
+            source: gehi_core::ImagerySource::GoogleEarth,
             options: DownloadOptions {
                 target_date: Some(world.d_2022),
                 match_policy: DateMatchPolicy::Exact,

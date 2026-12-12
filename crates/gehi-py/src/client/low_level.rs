@@ -5,12 +5,14 @@ use numpy::PyArray3;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
+use crate::errors::to_py_err;
 use crate::types::{
     PyRenderedXyzTile, fetched_tile_to_py, parse_aoi, parse_clear_scope, parse_date,
-    parse_match_policy, parse_optional_date, parse_resample_mode, py_to_tile_plan,
+    parse_match_policy, parse_optional_date, parse_resample_mode, parse_source, py_to_tile_plan,
     quadtree_packet_to_py, raster_buffer_to_py, rendered_xyz_to_py, tile_plan_to_py,
-    to_py_via_serde,
+    to_py_via_serde, wayback_raster_buffer_to_py,
 };
+use gehi_core::GehiError as CoreGehiError;
 
 impl PyClient {
     #[allow(clippy::too_many_arguments)]
@@ -87,31 +89,83 @@ impl PyClient {
         max_date_diff_days: Option<u32>,
         force_no_limit: bool,
         max_raster_mb: Option<u64>,
+        source: &str,
     ) -> PyResult<(Bound<'py, PyArray3<u8>>, Bound<'py, PyDict>)> {
         let parsed_aoi = parse_aoi(py, aoi)?;
         let target_date = parse_optional_date(py, date)?;
         let policy = parse_match_policy(py, match_policy)?;
-        let resample = parse_resample_mode(py, resample_mode)?;
+        let src = parse_source(py, source)?;
 
-        let opts = DownloadOptions {
-            target_date,
-            match_policy: policy,
-            max_date_diff_days,
-            fallback_levels,
-            resample_mode: resample,
-            alpha,
-            clip_to_aoi: clip_aoi,
-            max_tiles,
-            force_no_limit,
-            max_raster_bytes: max_raster_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
-            ..DownloadOptions::default()
-        };
+        match src {
+            gehi_core::provider::ImagerySource::Wayback => {
+                let wb = self.get_wayback(py)?;
+                let eng_cfg = self.get_engine(py)?.config().clone();
+                let max_bytes = max_raster_mb
+                    .map(|mb| mb.saturating_mul(1024 * 1024))
+                    .unwrap_or(eng_cfg.max_raster_bytes);
+                let eff_max_tiles = if force_no_limit {
+                    None
+                } else {
+                    max_tiles.or(eng_cfg.default_max_tiles)
+                };
+                if let Some(limit) = eff_max_tiles
+                    && limit > 0
+                {
+                    let tiles = gehi_core::provider::aoi_to_xyz_tiles(&parsed_aoi, zoom)
+                        .map_err(|e| to_py_err(py, e))?;
+                    if tiles.len() > limit {
+                        return Err(to_py_err(
+                            py,
+                            CoreGehiError::budget_exceeded(format!(
+                                "Wayback read_array requires {} tiles at zoom {zoom}, exceeding max_tiles ({limit})",
+                                tiles.len()
+                            )),
+                        ));
+                    }
+                }
+                let buf = self.block_on(py, async move {
+                    let releases = wb.fetch_releases(false).await?;
+                    let rel = super::select_wayback_release(
+                        &releases,
+                        target_date,
+                        policy,
+                        max_date_diff_days,
+                    )?
+                    .clone();
+                    wb.read_array(&parsed_aoi, zoom, &rel, alpha, clip_aoi, max_bytes)
+                        .await
+                })?;
+                wayback_raster_buffer_to_py(py, buf)
+            }
+            gehi_core::provider::ImagerySource::Google => {
+                let resample = parse_resample_mode(py, resample_mode)?;
+                let opts = DownloadOptions {
+                    target_date,
+                    match_policy: policy,
+                    max_date_diff_days,
+                    fallback_levels,
+                    resample_mode: resample,
+                    alpha,
+                    clip_to_aoi: clip_aoi,
+                    max_tiles,
+                    force_no_limit,
+                    max_raster_bytes: max_raster_mb.map(|mb| mb.saturating_mul(1024 * 1024)),
+                    ..DownloadOptions::default()
+                };
 
-        let engine = self.get_engine(py)?;
-        let buf = self.block_on(py, async move {
-            engine.fetch_raster_buffer(&parsed_aoi, zoom, &opts).await
-        })?;
-        raster_buffer_to_py(py, buf)
+                let engine = self.get_engine(py)?;
+                let buf = self.block_on(py, async move {
+                    engine.fetch_raster_buffer(&parsed_aoi, zoom, &opts).await
+                })?;
+                raster_buffer_to_py(py, buf)
+            }
+            gehi_core::provider::ImagerySource::All => Err(to_py_err(
+                py,
+                CoreGehiError::invalid_input(
+                    "read_array() requires a single source ('google' or 'wayback'), not 'all'",
+                ),
+            )),
+        }
     }
 
     pub(super) fn render_xyz_tile_impl<'py>(

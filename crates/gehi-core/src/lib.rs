@@ -4,6 +4,7 @@ pub mod egress;
 pub mod engine;
 pub mod error;
 pub mod export;
+pub mod fs_util;
 pub mod gdal;
 pub mod proto;
 pub mod provider;
@@ -26,7 +27,8 @@ pub use engine::{
     FetchedTile, GehiEngine, ImagerySource, JobLedger, JobLedgerEntry, PointQueryResult,
     ProgressCallback, ProgressEvent, ProgressPhase, ProvenanceReport, RasterBuffer,
     RenderedXyzTile, ResolveOptions, SelectionRule, TaskLedgerStatus, TilePlan, WindowPick,
-    ZoomPointInfo, compile_from_catalog_csv, compile_selection, select_date_candidates,
+    ZoomPointInfo, compile_from_catalog_csv, compile_selection,
+    compile_selection_with_preferred_source, select_date_candidates,
 };
 pub use error::{ErrorCode, GehiError, Result};
 pub use proto::{

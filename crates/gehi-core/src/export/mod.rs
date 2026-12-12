@@ -2,6 +2,7 @@ pub mod cog;
 pub mod gpkg;
 pub mod mbtiles;
 pub mod pack;
+pub mod stac;
 
 pub use cog::{
     CogBackend, CogOptions, CogReport, OverviewResampling, build_cog_or_overviews,
@@ -13,3 +14,7 @@ pub use gpkg::{
 };
 pub use mbtiles::{MbtilesOptions, MbtilesWriteReport, MbtilesWriter, xyz_y_to_tms_y};
 pub use pack::{pack_google_gpkg, pack_google_mbtiles, pack_wayback_gpkg, pack_wayback_mbtiles};
+pub use stac::{
+    PROJ_EXTENSION_URI, STAC_VERSION, StacCollectionReport, StacItemInput, StacItemReport,
+    build_stac_item_json, write_stac_collection, write_stac_item,
+};

@@ -1,0 +1,61 @@
+name: Live Protocol Smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly Monday 04:00 UTC upstream protocol canary (Google dbRoot.v5 + Esri Wayback).
+    - cron: "0 4 * * 1"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  live-smoke:
+    name: Upstream Protocol Canary (Google + Wayback)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libclang-dev nasm perl
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build gehi CLI
+        run: cargo build --release -p gehi-cli
+
+      - name: Probe Google dbRoot.v5 and Esri Wayback catalog
+        run: |
+          set -euo pipefail
+          BIN="./target/release/gehi"
+
+          DOCTOR_JSON="$($BIN --cache-mode off doctor)"
+          python3 -c '
+          import json, sys
+          doc = json.loads(sys.argv[1])
+          assert doc["ok"] is True, f"doctor failed: {doc}"
+          assert doc["data"]["healthy"] is True, f"unhealthy doctor: {doc}"
+          qv = doc["data"]["dbroot"]["quadtree_version"]
+          assert isinstance(qv, int) and qv > 0, f"invalid quadtree_version: {qv}"
+          print(f"[OK] Google dbRoot.v5 healthy (quadtree_version={qv}, rtt_ms={doc[\"data\"][\"rtt_ms\"]:.1f})")
+          ' "$DOCTOR_JSON"
+
+          DATES_JSON="$($BIN --cache-mode off dates --point 116.391,39.907 --min-zoom 15 --max-zoom 15 --source all)"
+          python3 -c '
+          import json, sys
+          doc = json.loads(sys.argv[1])
+          assert doc["ok"] is True, f"dates failed: {doc}"
+          g_dates = doc["data"]["google"]["all_dates"]
+          w_releases = doc["data"]["wayback"]["releases"]
+          assert len(g_dates) > 0, "expected >= 1 Google Earth historical date"
+          assert len(w_releases) > 0, "expected >= 1 Esri Wayback release"
+          print(f"[OK] Dual-source dates probe passed (google={len(g_dates)} dates, wayback={len(w_releases)} releases)")
+          ' "$DATES_JSON"

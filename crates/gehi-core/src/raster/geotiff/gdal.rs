@@ -1,7 +1,7 @@
-use super::{TAG_MODEL_PIXEL_SCALE, TAG_MODEL_TIEPOINT};
 use crate::error::{GehiError, Result};
 pub use crate::gdal::discover_gdalwarp;
 use crate::gdal::{discover_gdalinfo, validate_safe_cli_path};
+use crate::raster::tiff_ifd::TiffIfdReader;
 use crate::tile::BBox;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -222,7 +222,8 @@ fn inspect_via_gdalinfo(gdalinfo_bin: &Path, tif_path: &Path) -> Result<GeoTiffM
     })
 }
 
-fn bounds_from_geotransform(width: u32, height: u32, gt: &[f64; 6]) -> BBox {
+/// Computes the 2D bounding box of a `width × height` raster from its 6-element GDAL GeoTransform.
+pub fn bounds_from_geotransform(width: u32, height: u32, gt: &[f64; 6]) -> BBox {
     let w = f64::from(width);
     let h = f64::from(height);
     let corners = [
@@ -252,178 +253,15 @@ fn bounds_from_geotransform(width: u32, height: u32, gt: &[f64; 6]) -> BBox {
 /// Pure-Rust Classic/BigTIFF IFD reader for `ImageWidth`, `ImageLength`, `ModelPixelScaleTag`,
 /// and `ModelTiepointTag` as a zero-dependency fallback when `gdalinfo` is absent.
 fn inspect_via_tiff_header(tif_path: &Path) -> Result<GeoTiffMetadata> {
-    use std::io::{Read, Seek, SeekFrom};
-
-    let mut file = std::fs::File::open(tif_path).map_err(|e| {
-        GehiError::io(format!(
-            "Failed to open GeoTIFF '{}' for metadata inspection: {e}",
-            tif_path.display()
-        ))
-    })?;
-
-    let mut hdr = [0u8; 16];
-    file.read_exact(&mut hdr[..8])?;
-    let le = match &hdr[0..2] {
-        b"II" => true,
-        b"MM" => false,
-        _ => return Err(GehiError::io("Not a valid TIFF header")),
-    };
-    let read_u16 = |b: &[u8]| -> u16 {
-        if le {
-            u16::from_le_bytes([b[0], b[1]])
-        } else {
-            u16::from_be_bytes([b[0], b[1]])
-        }
-    };
-    let read_u32 = |b: &[u8]| -> u32 {
-        if le {
-            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-        } else {
-            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-        }
-    };
-    let read_u64 = |b: &[u8]| -> u64 {
-        if le {
-            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        } else {
-            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        }
-    };
-    let read_f64 = |b: &[u8]| -> f64 {
-        if le {
-            f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        } else {
-            f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        }
-    };
-
-    let magic = read_u16(&hdr[2..4]);
-    let is_bigtiff = match magic {
-        42 => false,
-        43 => true,
-        _ => return Err(GehiError::io(format!("Unsupported TIFF magic {magic}"))),
-    };
-
-    let ifd_offset: u64 = if is_bigtiff {
-        file.read_exact(&mut hdr[8..16])?;
-        read_u64(&hdr[8..16])
-    } else {
-        u64::from(read_u32(&hdr[4..8]))
-    };
-
-    file.seek(SeekFrom::Start(ifd_offset))?;
-    let entry_count: u64 = if is_bigtiff {
-        let mut buf = [0u8; 8];
-        file.read_exact(&mut buf)?;
-        read_u64(&buf)
-    } else {
-        let mut buf = [0u8; 2];
-        file.read_exact(&mut buf)?;
-        u64::from(read_u16(&buf))
-    };
-
-    let mut width: Option<u32> = None;
-    let mut height: Option<u32> = None;
-    let mut pixel_scale_loc: Option<(u64, u64)> = None;
-    let mut tiepoint_loc: Option<(u64, u64)> = None;
-
-    for _ in 0..entry_count.min(4096) {
-        if is_bigtiff {
-            let mut e = [0u8; 20];
-            file.read_exact(&mut e)?;
-            let tag = read_u16(&e[0..2]);
-            let typ = read_u16(&e[2..4]);
-            let count = read_u64(&e[4..12]);
-            let val_or_off = read_u64(&e[12..20]);
-            match tag {
-                256 => {
-                    width = Some(if typ == 3 {
-                        u32::from(read_u16(&e[12..14]))
-                    } else if typ == 4 {
-                        read_u32(&e[12..16])
-                    } else {
-                        val_or_off as u32
-                    });
-                }
-                257 => {
-                    height = Some(if typ == 3 {
-                        u32::from(read_u16(&e[12..14]))
-                    } else if typ == 4 {
-                        read_u32(&e[12..16])
-                    } else {
-                        val_or_off as u32
-                    });
-                }
-                TAG_MODEL_PIXEL_SCALE if typ == 12 && count >= 2 => {
-                    pixel_scale_loc = Some((val_or_off, count));
-                }
-                TAG_MODEL_TIEPOINT if typ == 12 && count >= 6 => {
-                    tiepoint_loc = Some((val_or_off, count));
-                }
-                _ => {}
-            }
-        } else {
-            let mut e = [0u8; 12];
-            file.read_exact(&mut e)?;
-            let tag = read_u16(&e[0..2]);
-            let typ = read_u16(&e[2..4]);
-            let count = u64::from(read_u32(&e[4..8]));
-            let val_or_off = u64::from(read_u32(&e[8..12]));
-            match tag {
-                256 => {
-                    width = Some(if typ == 3 {
-                        u32::from(read_u16(&e[8..10]))
-                    } else {
-                        val_or_off as u32
-                    });
-                }
-                257 => {
-                    height = Some(if typ == 3 {
-                        u32::from(read_u16(&e[8..10]))
-                    } else {
-                        val_or_off as u32
-                    });
-                }
-                TAG_MODEL_PIXEL_SCALE if typ == 12 && count >= 2 => {
-                    pixel_scale_loc = Some((val_or_off, count));
-                }
-                TAG_MODEL_TIEPOINT if typ == 12 && count >= 6 => {
-                    tiepoint_loc = Some((val_or_off, count));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let width = width.ok_or_else(|| GehiError::io("TIFF missing ImageWidth tag"))?;
-    let height = height.ok_or_else(|| GehiError::io("TIFF missing ImageLength tag"))?;
-    let (scale_off, scale_cnt) =
-        pixel_scale_loc.ok_or_else(|| GehiError::io("GeoTIFF missing ModelPixelScaleTag"))?;
-    let (tie_off, tie_cnt) =
-        tiepoint_loc.ok_or_else(|| GehiError::io("GeoTIFF missing ModelTiepointTag"))?;
-
-    let mut scale_buf = vec![0u8; (scale_cnt.min(3) as usize) * 8];
-    file.seek(SeekFrom::Start(scale_off))?;
-    file.read_exact(&mut scale_buf)?;
-    let sx = read_f64(&scale_buf[0..8]);
-    let sy = read_f64(&scale_buf[8..16]);
-
-    let mut tie_buf = vec![0u8; (tie_cnt.min(6) as usize) * 8];
-    file.seek(SeekFrom::Start(tie_off))?;
-    file.read_exact(&mut tie_buf)?;
-    let i_px = read_f64(&tie_buf[0..8]);
-    let j_px = read_f64(&tie_buf[8..16]);
-    let x_geo = read_f64(&tie_buf[24..32]);
-    let y_geo = read_f64(&tie_buf[32..40]);
-
-    let origin_x = x_geo - i_px * sx;
-    let origin_y = y_geo + j_px * sy;
-    let geotransform = [origin_x, sx, 0.0, origin_y, 0.0, -sy];
-    let bounds = bounds_from_geotransform(width, height, &geotransform);
+    let reader = TiffIfdReader::open(tif_path)?;
+    let geotransform = reader
+        .geotransform()
+        .ok_or_else(|| GehiError::io("GeoTIFF missing ModelPixelScaleTag or ModelTiepointTag"))?;
+    let bounds = bounds_from_geotransform(reader.width, reader.height, &geotransform);
 
     Ok(GeoTiffMetadata {
-        width,
-        height,
+        width: reader.width,
+        height: reader.height,
         geotransform,
         bounds,
     })

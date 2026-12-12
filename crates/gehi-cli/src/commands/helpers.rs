@@ -13,11 +13,9 @@ use gehi_core::{
     EgressPool, EgressPoolConfig, EngineConfig, FeatureSpec, GehiError, KeyholeTile, PackedDate,
     Result,
 };
-use std::io::Write;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tempfile::NamedTempFile;
 
 pub fn fail_early(err: GehiError, warnings: &mut Vec<String>) -> CommandExecution {
     CommandExecution {
@@ -605,6 +603,7 @@ pub fn summarize_batch_results(
         job_dir,
         failed_tasks_jsonl,
         failed_tasks_csv,
+        stac_collection_path: None,
         total,
         succeeded,
         failed,
@@ -613,18 +612,7 @@ pub fn summarize_batch_results(
 }
 
 pub fn validate_template_safety(template: &str) -> Result<()> {
-    let path = Path::new(template);
-    for comp in path.components() {
-        match comp {
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(GehiError::invalid_input(format!(
-                    "--format-template '{template}' must be a relative path without '..' components"
-                )));
-            }
-            Component::CurDir | Component::Normal(_) => {}
-        }
-    }
-    Ok(())
+    gehi_core::fs_util::validate_relative_template(template)
 }
 
 pub fn date_in_range(date: PackedDate, start: Option<PackedDate>, end: Option<PackedDate>) -> bool {
@@ -643,44 +631,11 @@ pub fn date_in_range(date: PackedDate, start: Option<PackedDate>, end: Option<Pa
 
 /// Atomically writes pretty JSON via `NamedTempFile` + `sync_all` + `persist`.
 pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            std::fs::create_dir_all(p)?;
-            p.to_path_buf()
-        }
-        _ => PathBuf::from("."),
-    };
-    let payload = serde_json::to_vec_pretty(value)
-        .map_err(|e| GehiError::io(format!("Failed to serialize JSON: {e}")))?;
-    let mut tmp = NamedTempFile::new_in(&parent)?;
-    tmp.write_all(&payload)?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(path).map_err(|e| {
-        GehiError::io(format!(
-            "Failed to atomically persist '{}': {}",
-            path.display(),
-            e.error
-        ))
-    })?;
-    Ok(())
+    gehi_core::fs_util::write_json_atomic(path, value, true)
 }
 
 pub fn sanitize_filename_component(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() {
-        "feature".to_owned()
-    } else {
-        cleaned
-    }
+    gehi_core::fs_util::sanitize_filename_component(raw, "feature")
 }
 
 pub async fn apply_cog_or_overviews(

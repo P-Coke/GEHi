@@ -17,6 +17,7 @@ from ._gehi import (
     RateLimitedError,
     __version__,
     aoi_to_tiles,
+    export_stac,
     lonlat_to_tile,
     read_features,
     tile_from_path,
@@ -143,5 +144,6 @@ __all__ = [
     "aoi_to_tiles",
     "tiles_to_packet_prefixes",
     "read_features",
+    "export_stac",
     "features_from_geodataframe",
 ]

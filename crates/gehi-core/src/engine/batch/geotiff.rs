@@ -971,6 +971,8 @@ fn finalize_streaming_task_geotiff(
     let mut final_bounds = grid.bounds();
     let mut final_bytes = write_report.bytes_written;
     let mut world_file_path = write_report.world_file_path;
+    let mut effective_compression = opts.compression.as_str().to_owned();
+    let grid_snapped_to_tiles = false;
 
     if let Some(ref target_crs) = opts.target_crs {
         let trimmed = target_crs.trim();
@@ -992,6 +994,7 @@ fn finalize_streaming_task_geotiff(
             final_bytes = std::fs::metadata(&task.out_path)
                 .map(|m| m.len())
                 .unwrap_or(final_bytes);
+            effective_compression = "deflate".to_owned();
         }
     }
 
@@ -1045,6 +1048,8 @@ fn finalize_streaming_task_geotiff(
         exact_date_ratio,
         actual_date_counts,
         providers: used_providers,
+        effective_compression: effective_compression.clone(),
+        grid_snapped_to_tiles,
     };
 
     let provenance_path = if opts.write_provenance || opts.provenance_path.is_some() {
@@ -1082,5 +1087,7 @@ fn finalize_streaming_task_geotiff(
         provenance_path,
         provenance,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        effective_compression,
+        grid_snapped_to_tiles,
     })
 }

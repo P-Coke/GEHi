@@ -1039,3 +1039,213 @@ fn select_wayback_release_handles_all_policies_tiebreaks_and_max_diff() {
         select_wayback_release(&releases, d_0615, DateMatchPolicy::Closest, Some(2)).unwrap_err();
     assert_eq!(err.code, ErrorCode::NoData);
 }
+
+#[tokio::test]
+async fn wayback_jpeg_passthrough_sidecars_plan_read_array_dump_and_batch_dedup() {
+    use gehi_core::engine::DateMatchPolicy;
+    use gehi_core::provider::WaybackDownloadOptions;
+    use gehi_core::raster::TiffIfdReader;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tile_hits = Arc::new(AtomicUsize::new(0));
+    let jpeg_bytes = make_synthetic_jpeg(&RgbTile::solid(80, 140, 200), 90);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let config_body = serde_json::to_vec(&serde_json::json!({
+        "500": {
+            "itemTitle": "World Imagery (Wayback 2024-10-01)",
+            "itemURL": format!("{base_url}/tile/500/{{level}}/{{row}}/{{col}}")
+        }
+    }))
+    .unwrap();
+
+    let hits_srv = Arc::clone(&tile_hits);
+    let jpeg_srv = jpeg_bytes.clone();
+    let cfg_srv = config_body.clone();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&hits_srv);
+            let jpeg = jpeg_srv.clone();
+            let cfg = cfg_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (ct, body) = if path == "/waybackconfig.json" {
+                    ("application/json", cfg.as_slice())
+                } else if path.starts_with("/tile/500/") {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    ("image/jpeg", jpeg.as_slice())
+                } else {
+                    let resp =
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    return;
+                };
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let cache = Arc::new(
+        CacheManager::new(CacheConfig {
+            dir: tmp.path().join("cache"),
+            mode: CacheMode::Full,
+            ..CacheConfig::default()
+        })
+        .unwrap(),
+    );
+    let egress = Arc::new(
+        EgressPool::with_options(
+            vec![EgressConfig::direct()],
+            Duration::from_secs(10),
+            1,
+            true,
+            true,
+            None,
+        )
+        .unwrap(),
+    );
+    let client = WaybackClient::with_base_urls(
+        egress,
+        cache,
+        format!("{base_url}/waybackconfig.json"),
+        format!("{base_url}/tilemap"),
+    );
+
+    let aoi = Aoi::from_bbox(BBox::new(116.38, 39.90, 116.40, 39.92).unwrap());
+    let z = 14u8;
+
+    // 1. plan_download: ZERO tile HTTP requests!
+    let plan = client
+        .plan_download(&aoi, z, None, DateMatchPolicy::OnOrBefore, None, Some(100))
+        .await
+        .unwrap();
+    assert_eq!(tile_hits.load(Ordering::Relaxed), 0);
+    assert_eq!(plan.release_num, 500);
+    assert_eq!(plan.crs, "EPSG:3857");
+    assert!(plan.total_tiles > 0);
+    assert_eq!(plan.cached_tiles, 0);
+    assert_eq!(plan.network_tiles, plan.total_tiles);
+
+    let releases = client.fetch_releases(false).await.unwrap();
+    let rel = &releases[0];
+
+    // 2. Native EPSG:3857 jpeg-passthrough with .tfw and provenance.json!
+    let pt_path = tmp.path().join("wb_passthrough.tif");
+    let pt_rep = client
+        .download_geotiff_with_options(
+            &aoi,
+            z,
+            rel,
+            &pt_path,
+            &WaybackDownloadOptions {
+                jpeg_passthrough: true,
+                world_file: true,
+                write_provenance: true,
+                overwrite: true,
+                ..WaybackDownloadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(pt_rep.effective_compression, "jpeg_passthrough");
+    assert!(pt_rep.grid_snapped_to_tiles);
+    assert_eq!(pt_rep.crs, "EPSG:3857");
+    assert_eq!(pt_rep.width % 256, 0);
+    assert_eq!(pt_rep.height % 256, 0);
+    assert!(pt_rep.world_file_path.as_ref().is_some_and(|p| p.is_file()));
+    assert!(pt_rep.provenance_path.as_ref().is_some_and(|p| p.is_file()));
+
+    // Verify JPEG compression=7 and EPSG:3857 via TiffIfdReader
+    let reader = TiffIfdReader::open(&pt_path).unwrap();
+    assert_eq!(reader.compression, 7);
+    assert_eq!(reader.epsg_code(), Some(3857));
+
+    // After passthrough download, plan_download reports 100% cached_tiles!
+    let plan_after = client
+        .plan_download(&aoi, z, None, DateMatchPolicy::OnOrBefore, None, Some(100))
+        .await
+        .unwrap();
+    assert_eq!(plan_after.cached_tiles, plan_after.total_tiles);
+    assert_eq!(plan_after.network_tiles, 0);
+
+    // 3. Decoded mode with preview_png auto-falls back from jpeg_passthrough -> deflate
+    let dec_path = tmp.path().join("wb_preview.tif");
+    let prev_path = tmp.path().join("wb_preview.png");
+    let dec_rep = client
+        .download_geotiff_with_options(
+            &aoi,
+            z,
+            rel,
+            &dec_path,
+            &WaybackDownloadOptions {
+                jpeg_passthrough: true,
+                preview_png: Some(prev_path.clone()),
+                preview_max_edge: 128,
+                overwrite: true,
+                ..WaybackDownloadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(dec_rep.effective_compression, "deflate");
+    assert!(!dec_rep.grid_snapped_to_tiles);
+    assert!(prev_path.is_file());
+
+    // 4. read_array returns native EPSG:3857 RGB buffer
+    let arr_buf = client
+        .read_array(&aoi, z, rel, false, false, 64 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(arr_buf.crs, "EPSG:3857");
+    assert_eq!(arr_buf.bands, 3);
+    assert_eq!(
+        arr_buf.data.len(),
+        (arr_buf.width as usize) * (arr_buf.height as usize) * 3
+    );
+    assert!((i32::from(arr_buf.data[0]) - 80).abs() <= 5);
+
+    // 5. dump_tiles writes raw JPEGs + manifest.json
+    let dump_dir = tmp.path().join("wb_dump");
+    let dump_rep = client
+        .dump_tiles(&aoi, z, rel, &dump_dir, None, true, Some(100))
+        .await
+        .unwrap();
+    assert_eq!(dump_rep.written_tiles, plan.total_tiles);
+    assert_eq!(dump_rep.missing_tiles, 0);
+    assert!(dump_rep.manifest_path.as_ref().is_some_and(|p| p.is_file()));
+
+    // 6. fetch_unique_tiles_map deduplicates duplicate (release, tile) pairs across tasks
+    let tiles = aoi_to_xyz_tiles(&aoi, z).unwrap();
+    let mut dup_reqs = Vec::new();
+    for &t in &tiles {
+        dup_reqs.push((rel.clone(), t));
+        dup_reqs.push((rel.clone(), t));
+    }
+    let map = client
+        .fetch_unique_tiles_map(&dup_reqs, false)
+        .await
+        .unwrap();
+    assert_eq!(map.len(), tiles.len());
+
+    server.abort();
+}
