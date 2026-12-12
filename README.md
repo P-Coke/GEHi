@@ -16,7 +16,7 @@
 
 - **Blazing Throughput & Low Footprint**:
   - BoringSSL Chrome HTTP/2 (`wreq`) + per-egress BBR/AIMD congestion control + **BBR cross-session warm-start** (`meta.sqlite`) + **Goodput-RTT joint routing** + **tail-latency hedging**.
-  - Default **`--compression jpeg-passthrough`**: zero-decode, zero-reencode raw JPEG tiles written directly into 256×256 tiled `YCbCr JPEG` GeoTIFF (**6.8× smaller**, **2.0× lower RAM**, **~26% faster end-to-end** vs Deflate), with automatic graceful fallback to `deflate` whenever pixel-modifying options (`--alpha`, `--clip`, `--crs`, `--fallback-levels`, `--preview-png`, `--overviews`, `--cog`) are enabled.
+  - Default **`--compression jpeg-passthrough`**: zero-decode, zero-reencode raw JPEG tiles written directly into 256×256 tiled `YCbCr JPEG` GeoTIFF (**6.8× smaller**, **2.0× lower RAM**, **~26% faster end-to-end** vs Deflate), snapping the output extent outward to exact 256 px tile boundaries. Automatically falls back to pixel-exact `deflate` whenever pixel-modifying options (`--alpha`, `--clip`, `--crs`, `--fallback-levels`, `--preview-png`, `--overviews`, `--cog`) are enabled.
   - Default **`--cache meta`**: caches only `meta.sqlite` (`dbRoot.v5` + `qp-*` packets + BBR warm-start); never creates `tiles.sqlite` unless `--cache full` is explicitly requested.
 - **Structured "Catalog → Filter → Download" Pipeline**:
   - `gehi catalog` runs a single joint 4-level BFS `qp-*` pass across all vector features and exports `catalog.csv` (with a `select` column for Excel/Pandas/Agent curation) plus a `Year × Feature` coverage matrix CSV.
@@ -52,7 +52,7 @@ Measured on Windows x86_64 over a single local proxy (`--cache meta`, 0 throttle
 Download prebuilt single-file CLI binaries (`gehi.exe` / `gehi`) or cross-platform `abi3-py39` Python wheels (`gehi-*.whl`) directly from [GitHub Releases](https://github.com/P-Coke/GEHi/releases):
 
 ```bash
-pip install gehi-1.0.0-cp39-abi3-*.whl
+pip install gehi-1.0.1-cp39-abi3-*.whl
 ```
 
 ### Build from Source
@@ -107,22 +107,23 @@ See [examples/quick_download.py](examples/quick_download.py) and [examples/batch
 ```python
 import gehi
 
-client = gehi.Client(proxies=["http://127.0.0.1:10808"])  # default cache_mode="meta"
+with gehi.Client(proxies=["http://127.0.0.1:10808"]) as client:  # default cache_mode="meta"
+    avail = client.query_availability(
+        aoi=(116.385, 39.900, 116.400, 39.915),
+        zoom=17,
+        source="all",
+    )
+    print("Google dates:", len(avail["google"]["dates"]))
+    print("Wayback dates:", len(avail["wayback"]["dates"]))
 
-dates = client.query_availability(
-    bbox=(116.385, 39.900, 116.400, 39.915),
-    zoom=17,
-    source="all",
-)
-
-report = client.download_geotiff(
-    bbox=(116.385, 39.900, 116.400, 39.915),
-    zoom=18,
-    out_path="scene.tif",
-    date="2024-12-07",
-    overwrite=True,
-)
-print(report.width, report.height, report.bytes_written)
+    report = client.download_geotiff(
+        aoi=(116.385, 39.900, 116.400, 39.915),
+        zoom=18,
+        date="2024-12-07",
+        out_path="scene.tif",
+        overwrite=True,
+    )
+    print(report["width"], report["height"], report["bytes_written"])
 ```
 
 ---
@@ -131,7 +132,7 @@ print(report.width, report.height, report.bytes_written)
 
 ```text
 GEHi/
-├── Cargo.toml                  # Rust workspace (v1.0.0, edition 2024, MSRV 1.88)
+├── Cargo.toml                  # Rust workspace (v1.0.1, edition 2024, MSRV 1.88)
 ├── pyproject.toml              # maturin abi3-py39 wheel config
 ├── crates/
 │   ├── gehi-core/              # Core async engine (Keyhole, Wayback, vector, egress, cache, raster, export)

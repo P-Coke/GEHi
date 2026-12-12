@@ -1,0 +1,36 @@
+# Normalize all source, config, and documentation files to LF across platforms
+* text=auto eol=lf
+
+# Rust & Python source
+*.rs text eol=lf
+*.py text eol=lf
+*.pyi text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.jsonl text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+*.sh text eol=lf
+
+# Windows batch scripts
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.tif binary
+*.tiff binary
+*.gpkg binary
+*.mbtiles binary
+*.sqlite binary
+*.whl binary
+*.zip binary
+*.kmz binary
+*.shp binary
+*.dbf binary
+*.shx binary

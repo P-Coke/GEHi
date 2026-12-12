@@ -64,6 +64,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Doc Check
+        if: runner.os == 'Linux'
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps
+
       - name: Test
         run: cargo test --workspace
 
@@ -114,5 +120,6 @@ jobs:
       - name: Install wheel & run pytest
         shell: bash
         run: |
+          python -m py_compile examples/quick_download.py examples/batch_catalog_pipeline.py
           python -m pip install --force-reinstall dist/*.whl
           pytest python/tests/test_gehi.py -v

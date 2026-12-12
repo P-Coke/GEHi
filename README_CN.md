@@ -31,7 +31,7 @@
    - `--job-dir <DIR>` 持久化写出 `job_state.jsonl`、`failed_tasks.jsonl`、`failed_tasks.csv`，支持 `--resume <DIR>` 与 `--retry-only-retryable` 精准断点续传。
 5. **无损多时相打包与纯 Rust 金字塔 / COG**
    - 支持 `--pack tif|gpkg|mbtiles`：`gpkg`（GeoPackage）与 `mbtiles`（MBTiles 1.3）直接封装原始校验 JPEG 瓦片，实现多时相零重编码无损归档。
-   - GeoTIFF 默认采用 `--compression jpeg-passthrough`（零解码/零重编码原始 Keyhole JPEG 直通，按 256px 瓦片边界对齐）；当启用 `--alpha`/`--clip-aoi`/`--crs`/`--fallback-levels`/`--preview-png` 等像素修改选项或触发父级回退时**自动无感降级为 `deflate`**。同时支持 `deflate`/`zstd`/`lzw`/`jpeg`/`none`、`--overviews`（纯 Rust 分块多级金字塔）、`--cog`（优先调用 `gdal_translate -of COG`，无 GDAL 时自动降级为纯 Rust 分块金字塔）、Auto BigTIFF、`--provenance`、`--world-file` 与内存护栏 `--max-raster-mb`（默认 `512`）。
+   - GeoTIFF 默认采用 `--compression jpeg-passthrough`（零解码/零重编码原始 Keyhole JPEG 直通，输出范围向外吸附至 256px 瓦片边界）；当启用 `--alpha`/`--clip-aoi`/`--crs`/`--fallback-levels`/`--preview-png`/`--overviews`/`--cog` 等像素修改选项或触发父级回退时**自动无感降级为精确 bbox 像素对齐的 `deflate`**（若下游需要严格贴合 bbox 尺寸，可显式指定 `--compression deflate`）。同时支持 `deflate`/`zstd`/`lzw`/`jpeg`/`none`、`--overviews`（纯 Rust 分块多级金字塔）、`--cog`（优先调用 `gdal_translate -of COG`，无 GDAL 时自动降级为纯 Rust 分块金字塔）、Auto BigTIFF、`--provenance`、`--world-file` 与内存护栏 `--max-raster-mb`（默认 `512`）。
 6. **L1/L2/L3 三级缓存（默认 `--cache meta`）与 Agent-Native JSON CLI**
    - 默认 `--cache meta` 仅持久化 `meta.sqlite`（`dbRoot.v5` + `qp-*` 包 + BBR 跨会话热启动状态），**绝不创建 `tiles.sqlite`**；仅在显式指定 `--cache full` 时启用 L3 瓦片持久化。
    - CLI 默认在 **stdout** 输出单行 JSON 信封（`schema_version: "1"`），进度与日志严格输出至 **stderr**，配合确定性退出码（`0/2/3/4/5/6/7/130`）与瓦片预算护栏（`--max-tiles 5000`）。
@@ -42,7 +42,7 @@
 
 ```text
 GEHi/
-├── Cargo.toml                  # Rust Workspace（v1.0.0, edition 2024, rust-version 1.88）
+├── Cargo.toml                  # Rust Workspace（v1.0.1, edition 2024, rust-version 1.88）
 ├── pyproject.toml              # maturin 构建配置（gehi._gehi, abi3-py39）
 ├── crates/
 │   ├── gehi-core/              # 核心 Rust 引擎库
@@ -383,12 +383,6 @@ skills/gehi/
 2. 将整个 `skills/gehi/` 目录复制到所用 Agent 的 skills 发现路径中（或以符号链接挂载）：
    - **Claude Code / Codex / Antigravity**：放入全局 skills 目录（如 `~/.claude/skills/gehi/`、`~/.gemini/config/skills/gehi/`）或项目级 `.claude/skills/gehi/`。
    - **Cursor**：在规则/技能目录中挂载 `skills/gehi/` 并引用 `skills/gehi/SKILL.md`。
-
----
-
-## License
-
-Dual-licensed under `MIT OR Apache-2.0`.
 
 ---
 

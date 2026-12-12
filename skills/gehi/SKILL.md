@@ -1,9 +1,9 @@
 ---
 name: gehi
-description: Discover, catalog, plan, and download Google Earth & Esri Wayback Historical Imagery (GEHi v0.2) via the `gehi` CLI or Python SDK. Activate for historical satellite imagery, multi-feature catalogs, or GeoTIFF/GPKG/MBTiles exports.
+description: Discover, catalog, plan, and download Google Earth & Esri Wayback Historical Imagery (GEHi v1.0) via the `gehi` CLI or Python SDK. Activate for historical satellite imagery, multi-feature catalogs, or GeoTIFF/GPKG/MBTiles exports.
 ---
 
-# GEHi Skill (v0.2)
+# GEHi Skill (v1.0)
 
 **Contract**: `gehi` emits a single JSON envelope (`{"ok","schema_version":"1","command","data","warnings","error","telemetry"}`) on **stdout**; progress and logs go to **stderr**.
 

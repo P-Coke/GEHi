@@ -43,11 +43,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libclang-dev perl
+          sudo apt-get install -y cmake ninja-build clang libclang-dev nasm perl
 
       - name: Install native build dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja
+        run: brew install cmake ninja nasm
 
       - name: Install native build dependencies (Windows)
         if: runner.os == 'Windows'
@@ -113,7 +113,7 @@ jobs:
 
       - name: Install native build dependencies (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja
+        run: brew install cmake ninja nasm
 
       - name: Install native build dependencies (Windows)
         if: runner.os == 'Windows'
@@ -137,7 +137,15 @@ jobs:
           args: --release -m crates/gehi-py/Cargo.toml --out dist
           manylinux: ${{ matrix.manylinux }}
           before-script-linux: |
-            dnf install -y cmake clang clang-devel perl perl-IPC-Cmd
+            dnf install -y cmake ninja-build clang clang-devel nasm perl perl-IPC-Cmd
+
+      - name: Smoke-test built wheel (native host targets)
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip pytest numpy pillow
+          python -m pip install --force-reinstall dist/*.whl
+          pytest python/tests/test_gehi.py -v
 
       - uses: actions/upload-artifact@v4
         with:
