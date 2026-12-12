@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "gehi"
-version = "1.0.0"
+version = "1.0.1"
 description = "High-performance Rust + Python engine and CLI for Google Earth Historical Imagery and Esri World Imagery Wayback"
 readme = "README.md"
 license = { file = "LICENSE" }

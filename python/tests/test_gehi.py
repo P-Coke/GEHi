@@ -850,7 +850,7 @@ class _MockWaybackServer:
 
 class TestV02DefaultsAndConfig(unittest.TestCase):
     def test_version_and_unified_client_knobs(self) -> None:
-        self.assertEqual(gehi.__version__, "1.0.0")
+        self.assertEqual(gehi.__version__, "1.0.1")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             proxy_txt = tmp_path / "proxies.txt"
@@ -1137,6 +1137,49 @@ class TestV02CatalogPackAndWayback(unittest.TestCase):
                 )
                 self.assertTrue(wb_mb.exists())
                 self.assertGreater(wb_mb_rep["total_tiles"], 0)
+
+
+class TestExamplesContract(unittest.TestCase):
+    def test_examples_compile_and_match_client_signatures(self):
+        import ast
+        import inspect
+
+        examples_dir = Path(__file__).resolve().parents[2] / "examples"
+        py_files = sorted(examples_dir.glob("*.py"))
+        self.assertGreaterEqual(len(py_files), 2)
+
+        client_sigs = {}
+        for name in dir(gehi.Client):
+            if name.startswith("_"):
+                continue
+            attr = getattr(gehi.Client, name)
+            try:
+                client_sigs[name] = inspect.signature(attr)
+            except (TypeError, ValueError):
+                pass
+
+        for script in py_files:
+            src = script.read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=str(script))
+            compile(tree, str(script), "exec")
+
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "client"
+                    and node.func.attr in client_sigs
+                ):
+                    sig = client_sigs[node.func.attr]
+                    valid_params = set(sig.parameters.keys()) - {"self"}
+                    for kw in node.keywords:
+                        if kw.arg is not None:
+                            self.assertIn(
+                                kw.arg,
+                                valid_params,
+                                f"{script.name}: client.{node.func.attr}() uses unknown kwarg '{kw.arg}'",
+                            )
 
 
 if __name__ == "__main__":
