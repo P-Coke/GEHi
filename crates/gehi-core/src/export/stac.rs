@@ -513,16 +513,39 @@ fn relative_posix_href(base_dir: &Path, target: &Path) -> String {
 }
 
 fn canonicalize_or_abs(path: &Path) -> PathBuf {
-    if let Ok(canon) = std::fs::canonicalize(path) {
+    let abs = if path.is_absolute() {
+        normalize_lexical(path)
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => normalize_lexical(&cwd.join(path)),
+            Err(_) => normalize_lexical(path),
+        }
+    };
+
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
         return strip_win_verbatim_prefix(canon);
     }
-    if path.is_absolute() {
-        return normalize_lexical(path);
+
+    // Walk up to the nearest existing ancestor so symlinks (e.g. macOS `/var` -> `/private/var`)
+    // and Windows 8.3 short paths (`RUNNER~1` -> `runneradmin`) are canonicalized consistently
+    // even when the target file itself does not exist on disk yet.
+    let mut cur = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            let mut resolved = strip_win_verbatim_prefix(canon_parent);
+            for comp in tail.into_iter().rev() {
+                resolved.push(comp);
+            }
+            return resolved;
+        }
+        cur = parent;
     }
-    match std::env::current_dir() {
-        Ok(cwd) => normalize_lexical(&cwd.join(path)),
-        Err(_) => normalize_lexical(path),
-    }
+
+    abs
 }
 
 fn strip_win_verbatim_prefix(p: PathBuf) -> PathBuf {
