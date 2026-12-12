@@ -1,9 +1,10 @@
 use crate::error::{GehiError, Result};
+pub use crate::gdal::{discover_ogr2ogr, validate_safe_cli_path};
 use geo_types::{
     Coord, Geometry, GeometryCollection, Line, LineString, MultiLineString, MultiPoint,
     MultiPolygon, Point, Polygon, Rect, Triangle,
 };
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// WGS84 semi-major axis radius in meters for Spherical/Web Mercator (EPSG:3857).
@@ -173,71 +174,26 @@ pub fn reproject_geometry_web_mercator_to_wgs84(geom: Geometry<f64>) -> Geometry
     }
 }
 
-/// Discovers an external `ogr2ogr` binary from `explicit_bin`, `OGR2OGR_BIN`, `PATH`, or `CONDA_PREFIX`.
-pub fn discover_ogr2ogr(explicit_bin: Option<&Path>) -> Option<PathBuf> {
-    if let Some(p) = explicit_bin {
-        return p.is_file().then(|| p.to_path_buf());
-    }
-
-    if let Some(env_bin) = std::env::var_os("OGR2OGR_BIN")
-        && !env_bin.is_empty()
-    {
-        let candidate = PathBuf::from(env_bin);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    let exe_name = if cfg!(windows) {
-        "ogr2ogr.exe"
-    } else {
-        "ogr2ogr"
-    };
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    if let Some(conda_prefix) = std::env::var_os("CONDA_PREFIX") {
-        let base = PathBuf::from(conda_prefix);
-        for rel in [
-            Path::new("Library").join("bin").join(exe_name),
-            Path::new("bin").join(exe_name),
-        ] {
-            let candidate = base.join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    None
-}
-
-/// Rejects paths starting with `-` (or whose filename starts with `-`) to prevent CLI flag injection.
-pub fn validate_safe_cli_path(path: &Path, label: &str) -> Result<()> {
-    let raw = path.to_string_lossy();
-    if raw.starts_with('-')
-        || path
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with('-'))
-    {
-        return Err(GehiError::invalid_input(format!(
-            "Invalid {label} path '{}': paths starting with '-' are rejected for CLI safety",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
 /// Reprojects an arbitrary vector file to EPSG:4326 GeoJSON via external `ogr2ogr`.
 pub fn reproject_file_to_geojson_wgs84(path: &Path, ogr2ogr_bin: Option<&Path>) -> Result<String> {
+    reproject_layer_to_geojson_wgs84(path, None, ogr2ogr_bin)
+}
+
+/// Reprojects an arbitrary vector file (or a specific named layer in a multi-layer container such
+/// as `.gpkg`) to EPSG:4326 GeoJSON via external `ogr2ogr`.
+pub fn reproject_layer_to_geojson_wgs84(
+    path: &Path,
+    layer_name: Option<&str>,
+    ogr2ogr_bin: Option<&Path>,
+) -> Result<String> {
     validate_safe_cli_path(path, "vector input")?;
+    if let Some(layer) = layer_name
+        && (layer.is_empty() || layer.starts_with('-') || layer.contains('\0'))
+    {
+        return Err(GehiError::invalid_input(format!(
+            "Invalid vector layer name '{layer}' for ogr2ogr reprojection"
+        )));
+    }
 
     if !path.is_file() {
         return Err(GehiError::io(format!(
@@ -256,13 +212,18 @@ pub fn reproject_file_to_geojson_wgs84(path: &Path, ogr2ogr_bin: Option<&Path>) 
         )
     })?;
 
-    let output = Command::new(&bin)
-        .arg("-t_srs")
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-t_srs")
         .arg("EPSG:4326")
         .arg("-f")
         .arg("GeoJSON")
         .arg("/vsistdout/")
-        .arg(path)
+        .arg(path);
+    if let Some(layer) = layer_name {
+        cmd.arg(layer);
+    }
+
+    let output = cmd
         .output()
         .map_err(|e| GehiError::io(format!("Failed to spawn ogr2ogr '{}': {e}", bin.display())))?;
 

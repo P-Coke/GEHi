@@ -95,12 +95,12 @@ pub struct EgressMetrics {
 /// Features:
 /// - **Phase A (Startup / Fast Probe)**: Evaluated every `ramp_interval_ms` (default 300ms,
 ///   requiring at least 8 samples). While no throttle has occurred, `rtt_ewma_ms <= rtt_min_ms * 1.8`,
-///   and throughput is still rising (`current_bps >= peak_bps * 0.90` or within the first 3 ticks),
+///   and throughput is still rising (`current_bps >= peak_bps * 0.94` or within the first 3 ticks),
 ///   ramps aggressively by `step = max(window / 4, 8)` up to `max_concurrency`.
-/// - **Phase B (Cruise & Periodic Probe)**: Once throughput plateaus (2 consecutive windows
-///   `< peak_bps * 0.92`) OR `rtt_ewma_ms > rtt_min_ms * rtt_knee_factor`, transitions to Cruise
+/// - **Phase B (Cruise & Periodic Probe)**: Once throughput plateaus (3 consecutive windows
+///   `< peak_bps * 0.94`) OR `rtt_ewma_ms > rtt_min_ms * rtt_knee_factor`, transitions to Cruise
 ///   and locks to the estimated BDP window `ceil(peak_rps * (rtt_min_ms / 1000) * 1.35)` clamped
-///   within `[min_concurrency, max_concurrency]`. Every 5s in Cruise without throttles, performs
+///   within `[min_concurrency, max_concurrency]`. Every 3s in Cruise without throttles, performs
 ///   a single-window gentle probe `+max(4, window / 10)` to adapt upward if node bandwidth grows.
 /// - Zero window penalty on HTTP 404 (`on_not_found`).
 /// - Multiplicative decrease (`W = max(min, W / 2)`), immediate exit from Startup, and jittered

@@ -227,7 +227,7 @@ pub async fn exec_download(
             return match args.source {
                 CliSource::Google => {
                     let engine = match GehiEngine::new(cfg) {
-                        Ok(e) => e,
+                        Ok(e) => Arc::new(e),
                         Err(e) => return fail_early(e, warnings),
                     };
                     let resolve_opts = ResolveOptions {
@@ -238,7 +238,7 @@ pub async fn exec_download(
                         max_tiles: (args.max_tiles > 0).then_some(args.max_tiles),
                     };
                     let res = pack_google_mbtiles(
-                        &engine,
+                        Arc::clone(&engine),
                         &aoi,
                         args.zoom.min(WAYBACK_MAX_ZOOM),
                         &resolve_opts,
@@ -393,7 +393,9 @@ pub async fn exec_download(
                     opts.bigtiff,
                     args.cog,
                     args.overviews,
-                ) {
+                )
+                .await
+                {
                     Ok(c) => c,
                     Err(e) => {
                         return CommandExecution {
@@ -478,7 +480,9 @@ pub async fn exec_download(
                             base_opts.bigtiff,
                             args.cog,
                             args.overviews,
-                        ) {
+                        )
+                        .await
+                        {
                             Ok(c) => item.cog = c,
                             Err(e) => warnings.push(format!(
                                 "COG/overviews failed for '{}': {}",
@@ -567,7 +571,9 @@ async fn exec_download_wayback_tif(
             base_opts.bigtiff,
             args.cog,
             args.overviews,
-        ) {
+        )
+        .await
+        {
             Ok(c) => c,
             Err(e) => return fail_early(e, warnings),
         };
@@ -666,6 +672,7 @@ async fn exec_download_wayback_tif(
                     args.cog,
                     args.overviews,
                 )
+                .await
                 .ok()
                 .flatten();
                 succeeded += 1;

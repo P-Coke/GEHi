@@ -55,6 +55,29 @@ impl GpkgTileCrs {
     }
 }
 
+/// Sanitizes an arbitrary label into a valid SQLite/GeoPackage raster table name
+/// (`[A-Za-z_][A-Za-z0-9_]*`, max 128 bytes).
+pub fn sanitize_gpkg_table_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    let prefixed = if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
+        format!("img_{out}")
+    } else {
+        out
+    };
+    if prefixed.len() > 128 {
+        prefixed[..128].to_owned()
+    } else {
+        prefixed
+    }
+}
+
 /// Converts a Keyhole row (increasing northward) at `zoom` to an OGC GeoPackage tile row
 /// (increasing southward from north): `tile_row_from_north = (2^zoom - 1) - keyhole_row`.
 #[inline]

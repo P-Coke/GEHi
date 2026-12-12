@@ -2,15 +2,16 @@ use crate::commands::CommandExecution;
 use crate::commands::args::{AoiArgs, CliCompression, GlobalArgs};
 use crate::output::{CliBatchTaskResult, ErrorEnvelope, MultiDownloadOutput};
 use gehi_core::export::{
-    CogOptions, CogReport, GpkgRasterWriter, GpkgTileCrs, GpkgWriteReport, MbtilesOptions,
-    MbtilesWriteReport, MbtilesWriter, build_cog_or_overviews, keyhole_row_to_gpkg_row,
+    CogOptions, CogReport, GpkgWriteReport, MbtilesWriteReport, build_cog_or_overviews,
 };
+pub use gehi_core::export::{pack_google_gpkg, pack_google_mbtiles, sanitize_gpkg_table_name};
+pub use gehi_core::provider::select_wayback_release;
 use gehi_core::provider::{WAYBACK_MAX_ZOOM, WaybackClient, WaybackRelease, aoi_to_xyz_tiles};
 use gehi_core::vector::{parse_wkt_features, read_features};
 use gehi_core::{
-    Aoi, BBox, CacheConfig, CacheManager, CacheMode, Compression, DateMatchPolicy, DownloadOptions,
-    EgressConfig, EgressPool, EgressPoolConfig, EngineConfig, FeatureSpec, GehiEngine, GehiError,
-    KeyholeTile, PackedDate, ResolveOptions, Result,
+    Aoi, BBox, CacheConfig, CacheManager, CacheMode, Compression, DownloadOptions, EgressConfig,
+    EgressPool, EgressPoolConfig, EngineConfig, FeatureSpec, GehiError, KeyholeTile, PackedDate,
+    Result,
 };
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -664,22 +665,6 @@ pub fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<
     Ok(())
 }
 
-pub fn sanitize_gpkg_table_name(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    for c in raw.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            out.push(c);
-        } else {
-            out.push('_');
-        }
-    }
-    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
-        format!("img_{out}")
-    } else {
-        out
-    }
-}
-
 pub fn sanitize_filename_component(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -698,7 +683,7 @@ pub fn sanitize_filename_component(raw: &str) -> String {
     }
 }
 
-pub fn apply_cog_or_overviews(
+pub async fn apply_cog_or_overviews(
     tif_path: &Path,
     compression: Compression,
     bigtiff: gehi_core::BigTiffMode,
@@ -715,135 +700,16 @@ pub fn apply_cog_or_overviews(
         force_pure_rust: !want_cog && want_overviews,
         ..CogOptions::default()
     };
-    let report = build_cog_or_overviews(tif_path, tif_path, &opts)?;
+    let path_owned = tif_path.to_path_buf();
+    let report = tokio::task::spawn_blocking(move || {
+        build_cog_or_overviews(&path_owned, &path_owned, &opts)
+    })
+    .await
+    .map_err(|e| GehiError::io(format!("COG/overview task join failure: {e}")))??;
     Ok(Some(report))
 }
 
-/// Selects the best matching `WaybackRelease` according to `target_date`, `policy`, and `max_date_diff_days`.
-pub fn select_wayback_release(
-    releases: &[WaybackRelease],
-    target_date: Option<PackedDate>,
-    policy: DateMatchPolicy,
-    max_date_diff_days: Option<u32>,
-) -> Result<&WaybackRelease> {
-    if releases.is_empty() {
-        return Err(GehiError::no_data("No Esri Wayback releases available"));
-    }
-    let Some(target) = target_date else {
-        return Ok(&releases[0]);
-    };
-
-    let days_diff = |a: PackedDate, b: PackedDate| -> i64 {
-        let to_days = |d: PackedDate| -> i64 {
-            // Simple proleptic day count using chrono-compatible formula via year/month/day
-            let y = i64::from(d.year());
-            let m = i64::from(d.month());
-            let day = i64::from(d.day());
-            let (y_adj, m_adj) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
-            let era = y_adj.div_euclid(400);
-            let yoe = y_adj - era * 400;
-            let doy = (153 * m_adj + 2) / 5 + day - 1;
-            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-            era * 146097 + doe
-        };
-        to_days(a) - to_days(b)
-    };
-
-    let within_diff = |d: PackedDate| -> bool {
-        match max_date_diff_days {
-            Some(max_d) => days_diff(d, target).unsigned_abs() <= u64::from(max_d),
-            None => true,
-        }
-    };
-
-    let matched = match policy {
-        DateMatchPolicy::Exact => releases.iter().find(|r| r.release_date == target),
-        DateMatchPolicy::OnOrBefore => releases
-            .iter()
-            .filter(|r| r.release_date <= target && within_diff(r.release_date))
-            .max_by(|a, b| {
-                a.release_date
-                    .cmp(&b.release_date)
-                    .then_with(|| a.release_num.cmp(&b.release_num))
-            }),
-        DateMatchPolicy::OnOrAfter => releases
-            .iter()
-            .filter(|r| r.release_date >= target && within_diff(r.release_date))
-            .min_by(|a, b| {
-                a.release_date
-                    .cmp(&b.release_date)
-                    .then_with(|| a.release_num.cmp(&b.release_num))
-            }),
-        DateMatchPolicy::Closest => releases
-            .iter()
-            .filter(|r| within_diff(r.release_date))
-            .min_by(|a, b| {
-                let da = days_diff(a.release_date, target).unsigned_abs();
-                let db = days_diff(b.release_date, target).unsigned_abs();
-                da.cmp(&db)
-                    .then_with(|| b.release_date.cmp(&a.release_date))
-                    .then_with(|| b.release_num.cmp(&a.release_num))
-            }),
-    };
-
-    matched.ok_or_else(|| {
-        GehiError::no_data(format!(
-            "No Esri Wayback release matched date {} with policy {:?}",
-            target.to_iso(),
-            policy
-        ))
-    })
-}
-
-/// Packs one or more Google Earth dated layers into a single lossless GeoPackage.
-#[allow(clippy::too_many_arguments)]
-pub async fn pack_google_gpkg(
-    engine: &GehiEngine,
-    aoi: &Aoi,
-    zoom: u8,
-    date_specs: &[(String, Option<PackedDate>)],
-    match_policy: DateMatchPolicy,
-    max_date_diff_days: Option<u32>,
-    fallback_levels: u8,
-    max_tiles: Option<usize>,
-    out_path: &Path,
-    overwrite: bool,
-) -> Result<GpkgWriteReport> {
-    let mut writer = GpkgRasterWriter::create(out_path, overwrite)?;
-    for (label, target_date) in date_specs {
-        let resolve_opts = ResolveOptions {
-            target_date: *target_date,
-            match_policy,
-            max_date_diff_days,
-            fallback_levels,
-            max_tiles,
-        };
-        let plans = engine.resolve_tiles(aoi, zoom, &resolve_opts).await?;
-        let fetched = engine.fetch_tiles(&plans, false).await?;
-
-        let mut owned: Vec<(u32, u32, Vec<u8>)> = Vec::new();
-        for item in fetched {
-            if let Some(bytes) = item.jpeg_bytes {
-                let row = keyhole_row_to_gpkg_row(zoom, item.plan.target_tile.row)?;
-                owned.push((item.plan.target_tile.col, row, bytes));
-            }
-        }
-        if owned.is_empty() {
-            return Err(GehiError::no_data(format!(
-                "No Google Earth tiles available for date '{label}' at zoom {zoom}"
-            )));
-        }
-        let refs: Vec<(u32, u32, &[u8])> = owned
-            .iter()
-            .map(|(c, r, b)| (*c, *r, b.as_slice()))
-            .collect();
-        let table = sanitize_gpkg_table_name(&format!("ge_{label}_z{zoom}"));
-        writer.add_layer(&table, GpkgTileCrs::Epsg4326Keyhole, zoom, &refs)?;
-    }
-    writer.finish()
-}
-
-/// Packs one or more Esri Wayback releases into a single lossless GeoPackage.
+/// Packs one or more Esri Wayback releases into a single lossless GeoPackage (best-effort skips 404 tiles).
 pub async fn pack_wayback_gpkg(
     client: &WaybackClient,
     aoi: &Aoi,
@@ -852,92 +718,11 @@ pub async fn pack_wayback_gpkg(
     out_path: &Path,
     overwrite: bool,
 ) -> Result<GpkgWriteReport> {
-    let tiles = aoi_to_xyz_tiles(aoi, zoom)?;
-    if tiles.is_empty() {
-        return Err(GehiError::no_data(format!(
-            "AOI produced zero Wayback tiles at zoom {zoom}"
-        )));
-    }
-    let mut writer = GpkgRasterWriter::create(out_path, overwrite)?;
-    for rel in releases {
-        let mut owned: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(tiles.len());
-        for &tile in &tiles {
-            if let Ok(bytes) = client.fetch_tile_jpeg(rel, tile).await {
-                owned.push((tile.x, tile.y, bytes));
-            }
-        }
-        if owned.is_empty() {
-            return Err(GehiError::no_data(format!(
-                "No Wayback tiles fetched for release {} ({})",
-                rel.release_num,
-                rel.release_date.to_iso()
-            )));
-        }
-        let refs: Vec<(u32, u32, &[u8])> = owned
-            .iter()
-            .map(|(c, r, b)| (*c, *r, b.as_slice()))
-            .collect();
-        let table = sanitize_gpkg_table_name(&format!(
-            "wb_{}_r{}_z{zoom}",
-            rel.release_date.to_iso(),
-            rel.release_num
-        ));
-        writer.add_layer(&table, GpkgTileCrs::Epsg3857WebMercator, zoom, &refs)?;
-    }
-    writer.finish()
+    gehi_core::export::pack_wayback_gpkg(client, aoi, zoom, releases, out_path, overwrite, true)
+        .await
 }
 
-/// Packs Google Earth imagery into an MBTiles 1.3 archive by rendering Web Mercator XYZ tiles.
-pub async fn pack_google_mbtiles(
-    engine: &GehiEngine,
-    aoi: &Aoi,
-    zoom: u8,
-    resolve_opts: &ResolveOptions,
-    name: &str,
-    out_path: &Path,
-    overwrite: bool,
-) -> Result<MbtilesWriteReport> {
-    let xyz_tiles = aoi_to_xyz_tiles(aoi, zoom)?;
-    if xyz_tiles.is_empty() {
-        return Err(GehiError::no_data(format!(
-            "AOI produced zero Web Mercator XYZ tiles at zoom {zoom}"
-        )));
-    }
-    let mut writer = MbtilesWriter::create(
-        out_path,
-        MbtilesOptions {
-            name: name.to_owned(),
-            format: Some("png".to_owned()),
-            description: Some("Google Earth Historical Imagery via GEHi".to_owned()),
-            overwrite,
-        },
-    )?;
-
-    let target_date = match resolve_opts.target_date {
-        Some(d) => d,
-        None => PackedDate::parse_iso("2099-12-31")?,
-    };
-    let effective_policy = if resolve_opts.target_date.is_some() {
-        resolve_opts.match_policy
-    } else {
-        DateMatchPolicy::OnOrBefore
-    };
-    let mut owned: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(xyz_tiles.len());
-    for tile in xyz_tiles {
-        let rendered = engine
-            .render_xyz_tile(target_date, tile.z, tile.x, tile.y, effective_policy)
-            .await?;
-        owned.push((tile.x, tile.y, rendered.png_bytes));
-    }
-    let refs: Vec<(u32, u32, &[u8])> = owned
-        .iter()
-        .map(|(c, r, b)| (*c, *r, b.as_slice()))
-        .collect();
-    writer.add_tiles(zoom, &refs)?;
-    writer.finish()
-}
-
-/// Packs Esri Wayback imagery into an MBTiles 1.3 archive (lossless raw JPEG BLOBs).
+/// Packs Esri Wayback imagery into an MBTiles 1.3 archive (best-effort skips 404 tiles).
 pub async fn pack_wayback_mbtiles(
     client: &WaybackClient,
     aoi: &Aoi,
@@ -947,42 +732,8 @@ pub async fn pack_wayback_mbtiles(
     out_path: &Path,
     overwrite: bool,
 ) -> Result<MbtilesWriteReport> {
-    let xyz_tiles = aoi_to_xyz_tiles(aoi, zoom)?;
-    if xyz_tiles.is_empty() {
-        return Err(GehiError::no_data(format!(
-            "AOI produced zero Wayback tiles at zoom {zoom}"
-        )));
-    }
-    let mut writer = MbtilesWriter::create(
-        out_path,
-        MbtilesOptions {
-            name: name.to_owned(),
-            format: Some("jpg".to_owned()),
-            description: Some(format!(
-                "Esri World Imagery Wayback {} (#{})",
-                release.release_date.to_iso(),
-                release.release_num
-            )),
-            overwrite,
-        },
-    )?;
-
-    let mut owned: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(xyz_tiles.len());
-    for tile in xyz_tiles {
-        if let Ok(bytes) = client.fetch_tile_jpeg(release, tile).await {
-            owned.push((tile.x, tile.y, bytes));
-        }
-    }
-    if owned.is_empty() {
-        return Err(GehiError::no_data(format!(
-            "No Wayback tiles fetched for release {}",
-            release.release_num
-        )));
-    }
-    let refs: Vec<(u32, u32, &[u8])> = owned
-        .iter()
-        .map(|(c, r, b)| (*c, *r, b.as_slice()))
-        .collect();
-    writer.add_tiles(zoom, &refs)?;
-    writer.finish()
+    gehi_core::export::pack_wayback_mbtiles(
+        client, aoi, zoom, release, name, out_path, overwrite, true,
+    )
+    .await
 }

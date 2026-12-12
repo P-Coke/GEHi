@@ -25,33 +25,7 @@ fn lon_lat_to_3857(lon: f64, lat: f64) -> (f64, f64) {
 }
 
 fn find_test_gdal_tool(exe_name: &str) -> Option<PathBuf> {
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe_name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(conda_prefix) = std::env::var_os("CONDA_PREFIX") {
-        let base = PathBuf::from(conda_prefix);
-        for rel in [
-            Path::new("Library").join("bin").join(exe_name),
-            Path::new("bin").join(exe_name),
-        ] {
-            let candidate = base.join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    if let Some(env_bin) = std::env::var_os("GEHI_TEST_GDAL_BIN") {
-        let candidate = PathBuf::from(env_bin).join(exe_name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    gehi_core::gdal::discover_tool(None, exe_name, None, None)
 }
 
 fn run_gdalinfo_json(gdalinfo: &Path, target: &str, with_stats: bool) -> serde_json::Value {
@@ -994,4 +968,110 @@ fn test_gpkg_and_mbtiles_atomic_no_sidecars_and_drop_cleanup() {
             vec!["aborted.mbtiles".to_string()]
         );
     }
+}
+
+#[test]
+fn test_pure_rust_cog_budget_guard_resampling_and_jpeg_alpha_rejection() {
+    use gehi_core::export::OverviewResampling;
+    use gehi_core::{Aoi, ErrorCode};
+
+    let tmp = TempDir::new().unwrap();
+    let bbox = BBox::new(116.38, 39.90, 116.42, 39.94).unwrap();
+    let grid = RasterGridSpec::from_bbox(&bbox, 14).unwrap();
+
+    // Create a small 4-band RGBA GeoTIFF for budget + JPEG+alpha + resampling checks.
+    let src_rgba = tmp.path().join("src_rgba.tif");
+    let mut writer = StreamingGeoTiffWriter::create(
+        &src_rgba,
+        grid,
+        GeoTiffWriterOptions {
+            compression: Compression::Deflate,
+            alpha: true,
+            ..GeoTiffWriterOptions::default()
+        },
+    )
+    .unwrap();
+    let mut tile = RgbTile::solid(0, 0, 0);
+    for y in 0..TILE_SIZE {
+        for x in 0..TILE_SIZE {
+            let off = (y * TILE_SIZE + x) * 3;
+            tile.data[off] = (x & 0xff) as u8;
+            tile.data[off + 1] = (y & 0xff) as u8;
+            tile.data[off + 2] = ((x + y) & 0xff) as u8;
+        }
+    }
+    let tiles = Aoi::from_bbox(bbox).tiles_for_zoom(14).unwrap();
+    let placed: Vec<(KeyholeTile, &RgbTile)> = tiles.into_iter().map(|t| (t, &tile)).collect();
+    for stripe_row in 0..grid.tiles_down() {
+        writer
+            .write_stripe_from_tiles(stripe_row, &placed, None)
+            .unwrap();
+    }
+    writer.finish_with_overwrite(true).unwrap();
+
+    // 1. max_raster_bytes budget guardrail must reject oversized raster with BudgetExceeded.
+    let budget_err = build_cog_or_overviews(
+        &src_rgba,
+        &tmp.path().join("budget_fail.tif"),
+        &CogOptions {
+            force_pure_rust: true,
+            max_raster_bytes: Some(128),
+            overwrite: true,
+            ..CogOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(budget_err.code, ErrorCode::BudgetExceeded);
+
+    // 2. 4-band RGBA + JPEG compression must be rejected with InvalidInput.
+    let jpeg_alpha_err = build_cog_or_overviews(
+        &src_rgba,
+        &tmp.path().join("jpeg_alpha_fail.tif"),
+        &CogOptions {
+            force_pure_rust: true,
+            compression: Compression::Jpeg { quality: 85 },
+            overwrite: true,
+            ..CogOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert_eq!(jpeg_alpha_err.code, ErrorCode::InvalidInput);
+
+    // 3. Nearest, Bilinear, and Cubic pure-Rust resampling must all succeed cleanly.
+    for (label, resampling) in [
+        ("nearest", OverviewResampling::Nearest),
+        ("bilinear", OverviewResampling::Bilinear),
+        ("cubic", OverviewResampling::Cubic),
+    ] {
+        let dst = tmp.path().join(format!("ov_{label}.tif"));
+        let rep = build_cog_or_overviews(
+            &src_rgba,
+            &dst,
+            &CogOptions {
+                force_pure_rust: true,
+                resampling,
+                overview_levels: vec![2, 4],
+                overwrite: true,
+                ..CogOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.backend, CogBackend::PureRustTiledOverviews);
+        assert_eq!(rep.overview_levels, vec![2, 4]);
+        assert!(dst.is_file() && rep.bytes_written > 0);
+    }
+}
+
+#[test]
+fn test_sanitize_gpkg_table_name_normalizes_edge_cases() {
+    use gehi_core::export::sanitize_gpkg_table_name;
+
+    assert_eq!(
+        sanitize_gpkg_table_name("ge_2024-05-01_z17"),
+        "ge_2024_05_01_z17"
+    );
+    assert_eq!(sanitize_gpkg_table_name("2024-05-01"), "img_2024_05_01");
+    assert_eq!(sanitize_gpkg_table_name(""), "img_");
+    let long = "a".repeat(200);
+    assert_eq!(sanitize_gpkg_table_name(&long).len(), 128);
 }

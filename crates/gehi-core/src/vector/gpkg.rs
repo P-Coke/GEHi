@@ -1,8 +1,8 @@
 use crate::error::{GehiError, Result};
 use crate::tile::Aoi;
 use crate::vector::reproject::{
-    DetectedCrs, detect_crs_from_srid, reproject_file_to_geojson_wgs84,
-    reproject_geometry_web_mercator_to_wgs84,
+    DetectedCrs, detect_crs_from_srid, reproject_geometry_web_mercator_to_wgs84,
+    reproject_layer_to_geojson_wgs84,
 };
 use crate::vector::{VectorFeature, parse_geojson_features, resolve_feature_id};
 use geo_types::{
@@ -69,19 +69,32 @@ pub fn read_gpkg_features(path: &Path, id_field: Option<&str>) -> Result<Vec<Vec
         )));
     }
 
-    // Check CRS of each layer; if any layer requires external ogr2ogr reprojection, delegate the file.
+    // Classify CRS per layer so mixed-CRS and multi-layer GeoPackages preserve every layer.
     let mut layer_crs = Vec::with_capacity(layers.len());
     for (_, _, srs_id) in &layers {
-        let crs = lookup_gpkg_srs(&conn, *srs_id);
-        if matches!(crs, DetectedCrs::Other(_)) {
-            let geojson_str = reproject_file_to_geojson_wgs84(path, None)?;
-            return parse_geojson_features(&geojson_str, id_field);
-        }
-        layer_crs.push(crs);
+        layer_crs.push(lookup_gpkg_srs(&conn, *srs_id));
     }
 
     let mut features = Vec::new();
     for ((table_name, geom_col, _), crs) in layers.into_iter().zip(layer_crs) {
+        if matches!(crs, DetectedCrs::Other(_)) {
+            let geojson_str = reproject_layer_to_geojson_wgs84(path, Some(&table_name), None)?;
+            match parse_geojson_features(&geojson_str, id_field) {
+                Ok(mut layer_feats) => {
+                    // Re-resolve auto-generated fallback IDs (`feature_XXXX`) so multi-layer IDs stay unique.
+                    for feat in &mut layer_feats {
+                        if feat.id.starts_with("feature_") && id_field.is_none() {
+                            feat.id =
+                                resolve_feature_id(None, None, &feat.properties, features.len());
+                        }
+                        features.push(feat.clone());
+                    }
+                }
+                Err(err) if err.message.contains("contains no features") => continue,
+                Err(err) => return Err(err),
+            }
+            continue;
+        }
         let sql = format!("SELECT * FROM {}", quote_sqlite_ident(&table_name));
         let mut stmt = conn.prepare(&sql).map_err(|e| {
             GehiError::invalid_input(format!(

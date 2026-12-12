@@ -804,36 +804,7 @@ fn inset_bbox(b: BBox, frac: f64) -> BBox {
 }
 
 fn find_gdalinfo() -> Option<PathBuf> {
-    if let Some(env_bin) = std::env::var_os("GEHI_TEST_GDAL_BIN") {
-        let p = PathBuf::from(env_bin).join(if cfg!(windows) {
-            "gdalinfo.exe"
-        } else {
-            "gdalinfo"
-        });
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let candidates = [PathBuf::from("gdalinfo.exe"), PathBuf::from("gdalinfo")];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        let exe = if cfg!(windows) {
-            "gdalinfo.exe"
-        } else {
-            "gdalinfo"
-        };
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    gehi_core::gdal::discover_gdalinfo(None)
 }
 
 fn run_gdalinfo_json(gdalinfo: &Path, tif_path: &Path) -> serde_json::Value {

@@ -531,7 +531,7 @@ pub struct DownloadArgs {
     #[arg(long = "preview-max-edge", default_value_t = 1024, value_name = "PX")]
     pub preview_max_edge: u32,
 
-    /// Write scientific provenance JSON sidecar (<output>.provenance.json)
+    /// Write scientific provenance JSON sidecar (`<output>.provenance.json`)
     #[arg(long = "provenance", default_value_t = false)]
     pub provenance: bool,
 

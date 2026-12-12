@@ -4,6 +4,7 @@ pub mod egress;
 pub mod engine;
 pub mod error;
 pub mod export;
+pub mod gdal;
 pub mod proto;
 pub mod provider;
 pub mod raster;

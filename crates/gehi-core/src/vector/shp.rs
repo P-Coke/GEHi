@@ -14,6 +14,7 @@ use shapefile::dbase::{FieldValue, Record};
 use shapefile::{PolygonRing, Shape};
 use std::collections::BTreeMap;
 use std::path::Path;
+use tracing::warn;
 
 /// Reads all vector features from an Esri Shapefile (`.shp`, with optional `.dbf` and `.prj`).
 ///
@@ -23,7 +24,8 @@ use std::path::Path;
 ///   - Any other CRS -> delegates to `ogr2ogr -t_srs EPSG:4326 -f GeoJSON /vsistdout/`.
 pub fn read_shp_features(path: &Path, id_field: Option<&str>) -> Result<Vec<VectorFeature>> {
     let prj_path = path.with_extension("prj");
-    let crs = if prj_path.is_file() {
+    let missing_prj = !prj_path.is_file();
+    let crs = if !missing_prj {
         let prj_wkt = std::fs::read_to_string(&prj_path).map_err(|e| {
             GehiError::io(format!(
                 "Failed to read Shapefile projection '{}': {e}",
@@ -32,6 +34,10 @@ pub fn read_shp_features(path: &Path, id_field: Option<&str>) -> Result<Vec<Vect
         })?;
         detect_crs_from_wkt(&prj_wkt)
     } else {
+        warn!(
+            path = %path.display(),
+            "Shapefile is missing sibling .prj file; assuming EPSG:4326 WGS84 coordinates"
+        );
         DetectedCrs::Wgs84
     };
 
@@ -65,7 +71,15 @@ pub fn read_shp_features(path: &Path, id_field: Option<&str>) -> Result<Vec<Vect
                 geom = reproject_geometry_web_mercator_to_wgs84(geom);
             }
             let properties = dbf_record_to_properties(record);
-            let aoi = Aoi::from_geometry(geom)?;
+            let aoi = Aoi::from_geometry(geom).map_err(|e| {
+                if missing_prj {
+                    e.with_hint(
+                        "Shapefile has no sibling .prj file so coordinates were interpreted as EPSG:4326 degrees; provide a .prj file or reproject to EPSG:4326.",
+                    )
+                } else {
+                    e
+                }
+            })?;
             let id = resolve_feature_id(id_field, None, &properties, features.len());
             features.push(VectorFeature {
                 id,
@@ -95,7 +109,15 @@ pub fn read_shp_features(path: &Path, id_field: Option<&str>) -> Result<Vec<Vect
                 geom = reproject_geometry_web_mercator_to_wgs84(geom);
             }
             let properties = BTreeMap::new();
-            let aoi = Aoi::from_geometry(geom)?;
+            let aoi = Aoi::from_geometry(geom).map_err(|e| {
+                if missing_prj {
+                    e.with_hint(
+                        "Shapefile has no sibling .prj file so coordinates were interpreted as EPSG:4326 degrees; provide a .prj file or reproject to EPSG:4326.",
+                    )
+                } else {
+                    e
+                }
+            })?;
             let id = resolve_feature_id(id_field, None, &properties, features.len());
             features.push(VectorFeature {
                 id,

@@ -31,6 +31,15 @@ pub struct DbRootRow {
     pub fetched_at: u64,
 }
 
+/// Persisted per-egress BBR warm-start row stored in `meta.sqlite`'s `egress_bbr_state` table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BbrStateRow {
+    pub proxy_key: String,
+    pub steady_window: usize,
+    pub min_rtt_ms: f64,
+    pub updated_at: i64,
+}
+
 /// Persistent SQLite store statistics.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct WalStoreStats {
@@ -77,6 +86,13 @@ enum WriteOp {
         packed_date: u32,
         is_default: bool,
         accessed_at: u64,
+    },
+    PutBbrState {
+        proxy_key: String,
+        steady_window: i64,
+        min_rtt_ms: f64,
+        updated_at: i64,
+        reply: Option<std::sync::mpsc::SyncSender<Result<()>>>,
     },
     Flush {
         reply: oneshot::Sender<Result<()>>,
@@ -213,6 +229,117 @@ impl SqliteWalStore {
             })
             .await
             .map_err(|_| GehiError::io("SQLite meta writer thread exited unexpectedly"))
+    }
+
+    pub fn get_bbr_state_sync(&self, proxy_key: &str) -> Result<Option<BbrStateRow>> {
+        debug_assert_eq!(self.kind, StoreKind::Meta);
+        let idx = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        let conn = self.readers[idx]
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let row = conn
+            .query_row(
+                "SELECT proxy_key, steady_window, min_rtt_ms, updated_at \
+                 FROM egress_bbr_state WHERE proxy_key = ?1",
+                params![proxy_key],
+                |r| {
+                    let key: String = r.get(0)?;
+                    let steady_window: i64 = r.get(1)?;
+                    let min_rtt_ms: f64 = r.get(2)?;
+                    let updated_at: i64 = r.get(3)?;
+                    Ok((key, steady_window, min_rtt_ms, updated_at))
+                },
+            )
+            .optional()
+            .map_err(|e| classify_sqlite_err(e, &self.lock_errors, "get_bbr_state"))?;
+
+        Ok(
+            row.and_then(|(key, steady_window, min_rtt_ms, updated_at)| {
+                if steady_window <= 0 || !min_rtt_ms.is_finite() || min_rtt_ms <= 0.0 {
+                    return None;
+                }
+                Some(BbrStateRow {
+                    proxy_key: key,
+                    steady_window: steady_window as usize,
+                    min_rtt_ms,
+                    updated_at,
+                })
+            }),
+        )
+    }
+
+    /// Persists BBR warm-start state through the single-writer actor and waits for durable commit.
+    pub fn put_bbr_state_sync(&self, row: &BbrStateRow) -> Result<()> {
+        debug_assert_eq!(self.kind, StoreKind::Meta);
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        let op = WriteOp::PutBbrState {
+            proxy_key: row.proxy_key.clone(),
+            steady_window: row.steady_window as i64,
+            min_rtt_ms: row.min_rtt_ms,
+            updated_at: row.updated_at,
+            reply: Some(reply_tx),
+        };
+        let sender = self.sender()?;
+        match sender.try_send(op) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(op)) => {
+                // Avoid calling blocking_send from an active Tokio runtime thread; retry briefly.
+                let mut pending = op;
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                loop {
+                    match sender.try_send(pending) {
+                        Ok(()) => break,
+                        Err(mpsc::error::TrySendError::Full(returned)) => {
+                            if std::time::Instant::now() >= deadline {
+                                return Err(GehiError::io(
+                                    "SQLite meta writer channel remained full while saving BBR state",
+                                ));
+                            }
+                            pending = returned;
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            return Err(GehiError::io(
+                                "SQLite meta writer thread exited unexpectedly",
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(GehiError::io(
+                    "SQLite meta writer thread exited unexpectedly",
+                ));
+            }
+        }
+
+        reply_rx.recv().map_err(|_| {
+            GehiError::io("SQLite meta writer thread exited before acknowledging BBR state")
+        })?
+    }
+
+    /// Non-blocking enqueue of BBR warm-start state onto the single-writer actor (flushed on next batch or `flush()`).
+    pub fn enqueue_bbr_state(&self, row: &BbrStateRow) -> Result<()> {
+        debug_assert_eq!(self.kind, StoreKind::Meta);
+        let op = WriteOp::PutBbrState {
+            proxy_key: row.proxy_key.clone(),
+            steady_window: row.steady_window as i64,
+            min_rtt_ms: row.min_rtt_ms,
+            updated_at: row.updated_at,
+            reply: None,
+        };
+        match self.sender()?.try_send(op) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                warn!(
+                    "SQLite meta writer channel full; dropping non-critical BBR warm-start update"
+                );
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(GehiError::io(
+                "SQLite meta writer thread exited unexpectedly",
+            )),
+        }
     }
 
     pub async fn get_dbroot(&self) -> Result<Option<DbRootRow>> {
@@ -606,7 +733,13 @@ fn open_writer_connection(path: &Path, kind: StoreKind) -> Result<Connection> {
                     updated_at INTEGER NOT NULL,
                     PRIMARY KEY (path, epoch)
                 );
-                CREATE INDEX IF NOT EXISTS idx_qp_updated ON qp_packets(updated_at);",
+                CREATE INDEX IF NOT EXISTS idx_qp_updated ON qp_packets(updated_at);
+                CREATE TABLE IF NOT EXISTS egress_bbr_state (
+                    proxy_key TEXT PRIMARY KEY,
+                    steady_window INTEGER NOT NULL,
+                    min_rtt_ms REAL NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );",
             )
             .map_err(|e| GehiError::io(format!("failed to initialize meta.sqlite schema: {e}")))?;
         }
@@ -791,7 +924,8 @@ fn run_writer_thread(
 fn is_control_op(op: &WriteOp) -> bool {
     matches!(
         op,
-        WriteOp::Flush { .. }
+        WriteOp::PutBbrState { reply: Some(_), .. }
+            | WriteOp::Flush { .. }
             | WriteOp::Prune { .. }
             | WriteOp::ClearDbRoot { .. }
             | WriteOp::ClearPackets { .. }
@@ -816,6 +950,7 @@ fn commit_batch(
         let mut stmt_packet: Option<rusqlite::Statement<'_>> = None;
         let mut stmt_tile: Option<rusqlite::Statement<'_>> = None;
         let mut stmt_touch_tile: Option<rusqlite::Statement<'_>> = None;
+        let mut stmt_bbr: Option<rusqlite::Statement<'_>> = None;
 
         for op in batch.iter() {
             match op {
@@ -919,6 +1054,30 @@ fn commit_batch(
                     ])
                     .map_err(|e| classify_sqlite_err(e, lock_errors, "exec_touch_tile"))?;
                 }
+                WriteOp::PutBbrState {
+                    proxy_key,
+                    steady_window,
+                    min_rtt_ms,
+                    updated_at,
+                    ..
+                } => {
+                    let stmt = match stmt_bbr.as_mut() {
+                        Some(s) => s,
+                        None => stmt_bbr.insert(
+                            tx.prepare(
+                                "INSERT INTO egress_bbr_state (proxy_key, steady_window, min_rtt_ms, updated_at)
+                                 VALUES (?1, ?2, ?3, ?4)
+                                 ON CONFLICT(proxy_key) DO UPDATE SET
+                                     steady_window = excluded.steady_window,
+                                     min_rtt_ms = excluded.min_rtt_ms,
+                                     updated_at = excluded.updated_at",
+                            )
+                            .map_err(|e| classify_sqlite_err(e, lock_errors, "prep_bbr_state"))?,
+                        ),
+                    };
+                    stmt.execute(params![proxy_key, *steady_window, *min_rtt_ms, *updated_at])
+                        .map_err(|e| classify_sqlite_err(e, lock_errors, "exec_bbr_state"))?;
+                }
                 _ => {}
             }
         }
@@ -933,6 +1092,32 @@ fn commit_batch(
 
 fn handle_control_op(conn: &mut Connection, kind: StoreKind, op: WriteOp, lock_errors: &AtomicU64) {
     match op {
+        WriteOp::PutBbrState {
+            proxy_key,
+            steady_window,
+            min_rtt_ms,
+            updated_at,
+            reply,
+        } => {
+            let res = if kind == StoreKind::Meta {
+                conn.execute(
+                    "INSERT INTO egress_bbr_state (proxy_key, steady_window, min_rtt_ms, updated_at)
+                     VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(proxy_key) DO UPDATE SET
+                         steady_window = excluded.steady_window,
+                         min_rtt_ms = excluded.min_rtt_ms,
+                         updated_at = excluded.updated_at",
+                    params![proxy_key, steady_window, min_rtt_ms, updated_at],
+                )
+                .map(|_| ())
+                .map_err(|e| classify_sqlite_err(e, lock_errors, "put_bbr_state_sync"))
+            } else {
+                Ok(())
+            };
+            if let Some(tx) = reply {
+                let _ = tx.send(res);
+            }
+        }
         WriteOp::Flush { reply } => {
             // Pending batch was already committed before calling handle_control_op.
             let _ = reply.send(Ok(()));

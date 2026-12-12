@@ -63,8 +63,8 @@ impl GehiEngine {
             )
             .await;
 
-        // Persist BBR warm-start state and flush pending SQLite WAL writes cleanly on completion, error, or cancellation.
-        self.egress.persist_bbr_state(&self.cache);
+        // Enqueue BBR warm-start state on the single-writer WAL actor and flush cleanly.
+        self.egress.enqueue_bbr_state(&self.cache);
         let flush_res = self.cache.flush().await;
         match (res, flush_res) {
             (Ok(report), Ok(())) => Ok(report),

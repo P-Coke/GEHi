@@ -1852,3 +1852,64 @@ async fn goodput_rtt_joint_routing_shifts_traffic_away_from_throttled_low_goodpu
     h_fast.abort();
     h_slow.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bbr_state_concurrent_with_meta_writes_zero_sqlite_locks() {
+    let tmp = TempDir::new().expect("tempdir");
+    let cache = Arc::new(
+        CacheManager::new(CacheConfig {
+            dir: tmp.path().to_path_buf(),
+            mode: CacheMode::MetaOnly,
+            ..CacheConfig::default()
+        })
+        .expect("open meta cache"),
+    );
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs() as i64;
+
+    let mut handles = Vec::new();
+    for worker in 0..24usize {
+        let c = Arc::clone(&cache);
+        handles.push(tokio::spawn(async move {
+            for i in 0..20usize {
+                let path = format!("0301{worker:02}{i:02}");
+                c.put_packet(&path, 100 + i as u32, vec![worker as u8; 256])
+                    .await
+                    .expect("put_packet");
+                let state = BbrWarmState {
+                    proxy_key: format!("proxy-key-{worker}"),
+                    steady_window: 32 + i,
+                    min_rtt_ms: 10.0 + (i as f64) * 0.5,
+                    updated_at: now_secs,
+                };
+                if i % 5 == 0 {
+                    c.save_bbr_state(&state).expect("save_bbr_state");
+                } else {
+                    c.enqueue_bbr_state(&state).expect("enqueue_bbr_state");
+                }
+                let _ = c.load_bbr_state(&state.proxy_key, 3600);
+            }
+        }));
+    }
+
+    for h in handles {
+        h.await.expect("worker join");
+    }
+    cache.flush().await.expect("flush meta.sqlite");
+
+    for worker in 0..24usize {
+        let loaded = cache
+            .load_bbr_state(&format!("proxy-key-{worker}"), 3600)
+            .expect("BBR state persisted");
+        assert_eq!(loaded.steady_window, 32 + 19);
+    }
+
+    let stats = cache.stats().await.expect("cache stats");
+    assert_eq!(
+        stats.total_sqlite_lock_errors, 0,
+        "single-writer WAL actor must produce zero SQLite lock errors under concurrent packet + BBR writes"
+    );
+}

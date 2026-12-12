@@ -5,8 +5,8 @@ pub use wayback::{
     WAYBACK_TILEMAP_BASE_URL, WEB_MERCATOR_HALF_WORLD, WEB_MERCATOR_MAX_LAT,
     WEB_MERCATOR_WORLD_SPAN, WaybackClient, WaybackDateCoverage, WaybackDownloadReport,
     WaybackRelease, WaybackTile, aoi_to_xyz_tiles, epsg3857_to_lon_lat, lon_lat_to_epsg3857,
-    lon_lat_to_xyz, parse_wayback_config_json, write_wayback_geotiff, xyz_to_epsg3857_bounds,
-    xyz_to_wgs84_bounds,
+    lon_lat_to_xyz, parse_wayback_config_json, select_wayback_release, write_wayback_geotiff,
+    xyz_to_epsg3857_bounds, xyz_to_wgs84_bounds,
 };
 
 use crate::error::{GehiError, Result};

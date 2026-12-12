@@ -2,10 +2,9 @@ pub mod l1;
 pub mod sqlite_wal;
 
 pub use l1::{L1Cache, L1Stats};
-pub use sqlite_wal::{SqliteWalStore, StoreKind, StorePruneResult, WalStoreStats};
+pub use sqlite_wal::{BbrStateRow, SqliteWalStore, StoreKind, StorePruneResult, WalStoreStats};
 
-use crate::error::{GehiError, Result};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use std::future::Future;
 use std::path::PathBuf;
@@ -117,7 +116,6 @@ impl CacheManager {
         let l2_meta = match config.mode {
             CacheMode::MetaOnly | CacheMode::Full => {
                 let store = SqliteWalStore::open(config.dir.join("meta.sqlite"), StoreKind::Meta)?;
-                init_egress_bbr_schema(store.path())?;
                 Some(store)
             }
             CacheMode::Off => None,
@@ -454,91 +452,49 @@ impl CacheManager {
         Ok(PruneReport::default())
     }
 
-    /// Loads persisted BBR warm-start state for `proxy_key` from `meta.sqlite` if present and
-    /// newer than `max_age_secs`. Returns `None` under `CacheMode::Off` (memory-only) or if stale.
+    /// Loads persisted BBR warm-start state for `proxy_key` from `meta.sqlite` via the WAL read
+    /// pool if present and newer than `max_age_secs`. Returns `None` under `CacheMode::Off` or if stale.
     pub fn load_bbr_state(&self, proxy_key: &str, max_age_secs: i64) -> Option<BbrWarmState> {
         let meta = self.l2_meta.as_ref()?;
-        let conn = Connection::open_with_flags(
-            meta.path(),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .ok()?;
-        let _ = conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON;");
-
-        let row = conn
-            .query_row(
-                "SELECT proxy_key, steady_window, min_rtt_ms, updated_at \
-                 FROM egress_bbr_state WHERE proxy_key = ?1",
-                params![proxy_key],
-                |r| {
-                    let key: String = r.get(0)?;
-                    let steady_window: i64 = r.get(1)?;
-                    let min_rtt_ms: f64 = r.get(2)?;
-                    let updated_at: i64 = r.get(3)?;
-                    Ok((key, steady_window, min_rtt_ms, updated_at))
-                },
-            )
-            .optional()
-            .ok()??;
-
-        let (key, steady_window, min_rtt_ms, updated_at) = row;
-        if steady_window <= 0 || !min_rtt_ms.is_finite() || min_rtt_ms <= 0.0 {
-            return None;
-        }
+        let row = meta.get_bbr_state_sync(proxy_key).ok()??;
         let now = unix_now_secs() as i64;
-        if max_age_secs <= 0 || now.saturating_sub(updated_at) >= max_age_secs {
+        if max_age_secs <= 0 || now.saturating_sub(row.updated_at) >= max_age_secs {
             return None;
         }
-
         Some(BbrWarmState {
-            proxy_key: key,
-            steady_window: steady_window as usize,
-            min_rtt_ms,
-            updated_at,
+            proxy_key: row.proxy_key,
+            steady_window: row.steady_window,
+            min_rtt_ms: row.min_rtt_ms,
+            updated_at: row.updated_at,
         })
     }
 
-    /// Persists BBR warm-start state for an egress slot into `meta.sqlite`.
-    /// No-op (`Ok(())`) under `CacheMode::Off` (memory-only).
+    /// Persists BBR warm-start state for an egress slot through the single-writer WAL actor
+    /// and waits for durable commit. No-op (`Ok(())`) under `CacheMode::Off` (memory-only).
     pub fn save_bbr_state(&self, state: &BbrWarmState) -> Result<()> {
         let Some(ref meta) = self.l2_meta else {
             return Ok(());
         };
-        let conn = Connection::open_with_flags(
-            meta.path(),
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| {
-            GehiError::io(format!(
-                "failed to open meta.sqlite for BBR state write '{}': {e}",
-                meta.path().display()
-            ))
-        })?;
-        conn.execute_batch("PRAGMA busy_timeout=5000;")
-            .map_err(|e| {
-                GehiError::io(format!("failed to set busy_timeout on meta.sqlite: {e}"))
-            })?;
-        conn.execute_batch(EGRESS_BBR_STATE_SCHEMA).map_err(|e| {
-            GehiError::io(format!(
-                "failed to ensure egress_bbr_state table in meta.sqlite: {e}"
-            ))
-        })?;
-        conn.execute(
-            "INSERT INTO egress_bbr_state (proxy_key, steady_window, min_rtt_ms, updated_at) \
-             VALUES (?1, ?2, ?3, ?4) \
-             ON CONFLICT(proxy_key) DO UPDATE SET \
-                 steady_window = excluded.steady_window, \
-                 min_rtt_ms = excluded.min_rtt_ms, \
-                 updated_at = excluded.updated_at",
-            params![
-                state.proxy_key,
-                state.steady_window as i64,
-                state.min_rtt_ms,
-                state.updated_at,
-            ],
-        )
-        .map_err(|e| GehiError::io(format!("failed to save egress_bbr_state row: {e}")))?;
-        Ok(())
+        meta.put_bbr_state_sync(&BbrStateRow {
+            proxy_key: state.proxy_key.clone(),
+            steady_window: state.steady_window,
+            min_rtt_ms: state.min_rtt_ms,
+            updated_at: state.updated_at,
+        })
+    }
+
+    /// Non-blocking enqueue of BBR warm-start state into the single-writer WAL actor
+    /// (committed on the next batch tick or `flush().await`). Safe to call on async Tokio workers.
+    pub fn enqueue_bbr_state(&self, state: &BbrWarmState) -> Result<()> {
+        let Some(ref meta) = self.l2_meta else {
+            return Ok(());
+        };
+        meta.enqueue_bbr_state(&BbrStateRow {
+            proxy_key: state.proxy_key.clone(),
+            steady_window: state.steady_window,
+            min_rtt_ms: state.min_rtt_ms,
+            updated_at: state.updated_at,
+        })
     }
 
     /// Clears cache entries for the requested scope across both memory and SQLite tiers.
@@ -578,35 +534,6 @@ impl CacheManager {
         self.l1.sync_pending().await;
         Ok(())
     }
-}
-
-const EGRESS_BBR_STATE_SCHEMA: &str = "\
-CREATE TABLE IF NOT EXISTS egress_bbr_state (
-    proxy_key TEXT PRIMARY KEY,
-    steady_window INTEGER NOT NULL,
-    min_rtt_ms REAL NOT NULL,
-    updated_at INTEGER NOT NULL
-);";
-
-fn init_egress_bbr_schema(path: &std::path::Path) -> Result<()> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(|e| {
-        GehiError::io(format!(
-            "failed to open meta.sqlite for BBR schema init '{}': {e}",
-            path.display()
-        ))
-    })?;
-    conn.execute_batch("PRAGMA busy_timeout=5000;")
-        .map_err(|e| GehiError::io(format!("failed to set busy_timeout on meta.sqlite: {e}")))?;
-    conn.execute_batch(EGRESS_BBR_STATE_SCHEMA).map_err(|e| {
-        GehiError::io(format!(
-            "failed to initialize egress_bbr_state table in meta.sqlite: {e}"
-        ))
-    })?;
-    Ok(())
 }
 
 fn packet_cache_key(path: &str, epoch: u32) -> String {

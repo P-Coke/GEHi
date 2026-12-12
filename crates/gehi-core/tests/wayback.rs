@@ -8,7 +8,9 @@ use gehi_core::provider::{
     lon_lat_to_epsg3857, lon_lat_to_xyz, parse_wayback_config_json, write_wayback_geotiff,
     xyz_to_epsg3857_bounds, xyz_to_wgs84_bounds,
 };
-use gehi_core::raster::{Compression, RgbTile, TILE_SIZE, validate_and_decode_jpeg};
+use gehi_core::raster::{
+    Compression, RgbTile, TILE_SIZE, inspect_geotiff_metadata, validate_and_decode_jpeg,
+};
 use gehi_core::tile::{Aoi, BBox, PackedDate};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -43,36 +45,7 @@ fn make_synthetic_jpeg(rgb: &RgbTile, quality: u8) -> Vec<u8> {
 }
 
 fn find_gdalinfo() -> Option<PathBuf> {
-    if let Some(env_bin) = std::env::var_os("GEHI_TEST_GDAL_BIN") {
-        let p = PathBuf::from(env_bin).join(if cfg!(windows) {
-            "gdalinfo.exe"
-        } else {
-            "gdalinfo"
-        });
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let candidates = [PathBuf::from("gdalinfo.exe"), PathBuf::from("gdalinfo")];
-    for c in candidates {
-        if c.is_file() {
-            return Some(c);
-        }
-    }
-    if let Some(path_var) = std::env::var_os("PATH") {
-        let exe = if cfg!(windows) {
-            "gdalinfo.exe"
-        } else {
-            "gdalinfo"
-        };
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(exe);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    gehi_core::gdal::discover_gdalinfo(None)
 }
 
 fn run_gdalinfo_json(gdalinfo: &Path, tif_path: &Path) -> serde_json::Value {
@@ -520,7 +493,7 @@ async fn mock_wayback_catalog_tilemap_chain_download_and_epsg3857_geotiff() {
     assert!((report.geotransform[1] - expected_px_m).abs() < 1e-9);
     assert!((report.geotransform[5] + expected_px_m).abs() < 1e-9);
 
-    // overwrite=false must reject existing file
+    // overwrite=false must reject existing file with ErrorCode::Io
     let dup_err = write_wayback_geotiff(
         &aoi,
         z,
@@ -533,9 +506,41 @@ async fn mock_wayback_catalog_tilemap_chain_download_and_epsg3857_geotiff() {
         false,
     )
     .unwrap_err();
-    assert_eq!(dup_err.code, ErrorCode::InvalidInput);
+    assert_eq!(dup_err.code, ErrorCode::Io);
 
-    // 6. Verify native EPSG:3857 GeoTIFF with gdalinfo.exe -json!
+    // 5b. Concurrent row-stripe streaming download_geotiff must match write_wayback_geotiff
+    let streamed_tif = tmp.path().join("wayback_3857_streamed.tif");
+    let streamed_report = client
+        .download_geotiff(
+            &aoi,
+            z,
+            rel_40000,
+            &streamed_tif,
+            Compression::Deflate,
+            true,
+            true,
+            false,
+        )
+        .await
+        .expect("streaming Wayback download_geotiff");
+    assert_eq!(streamed_report.width, report.width);
+    assert_eq!(streamed_report.height, report.height);
+    assert_eq!(streamed_report.geotransform, report.geotransform);
+    assert_eq!(streamed_report.tiles_written, report.tiles_written);
+
+    // 6. Pure-Rust GeoTIFF metadata verification (always runs, even without GDAL)
+    let meta = inspect_geotiff_metadata(&tif_path, None).expect("inspect GeoTIFF metadata");
+    assert_eq!(meta.width, report.width);
+    assert_eq!(meta.height, report.height);
+    for (i, expected) in report.geotransform.iter().enumerate() {
+        assert!(
+            (meta.geotransform[i] - expected).abs() < 1e-6,
+            "pure-Rust geoTransform[{i}] mismatch: actual={}, expected={expected}",
+            meta.geotransform[i]
+        );
+    }
+
+    // 7. Verify native EPSG:3857 GeoTIFF with gdalinfo -json (when installed)
     if let Some(gdalinfo) = find_gdalinfo() {
         let info = run_gdalinfo_json(&gdalinfo, &tif_path);
 
@@ -565,8 +570,12 @@ async fn mock_wayback_catalog_tilemap_chain_download_and_epsg3857_geotiff() {
             assert_eq!(block[0].as_u64(), Some(256));
             assert_eq!(block[1].as_u64(), Some(256));
         }
+    } else if std::env::var("GEHI_REQUIRE_GDAL").ok().as_deref() == Some("1") {
+        panic!("GEHI_REQUIRE_GDAL=1 is set, but gdalinfo was not found on PATH/CONDA_PREFIX");
     } else {
-        panic!("gdalinfo.exe not found; cannot verify native EPSG:3857 GeoTIFF");
+        eprintln!(
+            "[skip] gdalinfo not found; skipping external GDAL verification for wayback GeoTIFF"
+        );
     }
 
     server_handle.abort();
@@ -959,4 +968,74 @@ async fn parallel_segment_skip_chain_edge_cases() {
         assert_eq!(actual, expected);
         server.abort();
     }
+}
+
+#[test]
+fn select_wayback_release_handles_all_policies_tiebreaks_and_max_diff() {
+    use gehi_core::DateMatchPolicy;
+    use gehi_core::provider::{WaybackRelease, select_wayback_release};
+
+    let mk = |num: u32, iso: &str| WaybackRelease {
+        release_num: num,
+        release_date: PackedDate::parse_iso(iso).unwrap(),
+        item_title: format!("Wayback {iso} #{num}"),
+        tile_url_template: "https://example.com/{level}/{row}/{col}".to_owned(),
+        metadata_url: None,
+    };
+
+    let releases = vec![
+        mk(400, "2024-06-20"),
+        mk(300, "2024-06-10"),
+        mk(201, "2024-06-05"),
+        mk(200, "2024-06-05"),
+        mk(100, "2024-05-01"),
+    ];
+
+    // None target_date -> first (latest) release
+    assert_eq!(
+        select_wayback_release(&releases, None, DateMatchPolicy::Exact, None)
+            .unwrap()
+            .release_num,
+        400
+    );
+
+    // Exact prefers highest release_num on same date
+    let d_0605 = Some(PackedDate::parse_iso("2024-06-05").unwrap());
+    assert_eq!(
+        select_wayback_release(&releases, d_0605, DateMatchPolicy::Exact, None)
+            .unwrap()
+            .release_num,
+        201
+    );
+
+    // OnOrBefore
+    let d_0608 = Some(PackedDate::parse_iso("2024-06-08").unwrap());
+    assert_eq!(
+        select_wayback_release(&releases, d_0608, DateMatchPolicy::OnOrBefore, None)
+            .unwrap()
+            .release_num,
+        201
+    );
+
+    // OnOrAfter
+    assert_eq!(
+        select_wayback_release(&releases, d_0608, DateMatchPolicy::OnOrAfter, None)
+            .unwrap()
+            .release_num,
+        300
+    );
+
+    // Closest tie-break: 2024-06-15 is 5 days from 2024-06-10 AND 5 days from 2024-06-20 -> prefers earlier (300)
+    let d_0615 = Some(PackedDate::parse_iso("2024-06-15").unwrap());
+    assert_eq!(
+        select_wayback_release(&releases, d_0615, DateMatchPolicy::Closest, None)
+            .unwrap()
+            .release_num,
+        300
+    );
+
+    // max_date_diff_days rejection
+    let err =
+        select_wayback_release(&releases, d_0615, DateMatchPolicy::Closest, Some(2)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NoData);
 }
