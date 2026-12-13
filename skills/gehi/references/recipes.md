@@ -189,3 +189,21 @@ gehi cache stats
 gehi cache prune --max-gb 2.0
 gehi cache clear --scope meta       # scopes: all | meta | tiles | dbroot | packets | negative
 ```
+
+## 9. `serve` — Local XYZ / WMTS Tile & Control-Plane Server (QGIS / Desktop GIS)
+
+Starts a high-performance local HTTP/1.1 server (`--cache full` default 2 GiB disk cache + TurboJPEG SIMD + Single-Flight L1 + Center-First `PriorityGate`), prints a single-line JSON readiness handshake on `stdout`, and serves until Ctrl+C (or stdin EOF with `--watch-stdin`).
+
+```bash
+# Default loopback binding with auto-generated 32-char auth token and ephemeral port
+gehi serve --watch-stdin
+
+# Local manual QGIS testing on fixed port without token auth (loopback-only unless --allow-insecure-remote)
+gehi serve --host 127.0.0.1 --port 8765 --no-auth
+```
+
+Key endpoints:
+- **XYZ tiles**: `GET /tiles/{google|google_default|wayback}/{latest|YYYY-MM-DD|r<num>}/{z}/{x}/{y}.{auto|jpg|png}?tile_size=256|512&policy=on_or_before&fallback=6&lock_zoom=&default_fallback=`
+- **WMTS 1.0.0** (recommended for QGIS 96 DPI 512px tiles): `GET /wmts/{source}/{date}/WMTSCapabilities.xml`
+- **Interactive metadata & viewport**: `GET /api/dates`, `GET /api/identify`, `GET /api/qa-grid`, `GET /api/filmstrip/tile`, `POST /api/viewport`, `POST /api/prefetch`
+- **Async jobs & admin**: `POST /api/plan`, `POST /api/jobs/{download|catalog|batch}`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/events` (SSE), `DELETE /api/jobs/{id}`, `GET /api/health`, `GET /api/metrics`, `POST /api/config`, `POST /api/cache/clear`

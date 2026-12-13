@@ -123,6 +123,42 @@ class TestSkillProgressiveContract(unittest.TestCase):
             skill_path = REPO_ROOT / skill_entry
             self.assertTrue((skill_path / "SKILL.md").is_file(), f"Missing SKILL.md at {skill_path}")
 
+    def test_workspace_version_consistency_across_all_manifests(self) -> None:
+        cargo_text = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        cargo_m = re.search(
+            r"(?ms)^\[workspace\.package\].*?^version\s*=\s*\"([^\"]+)\"",
+            cargo_text,
+        )
+        self.assertIsNotNone(cargo_m, "Missing [workspace.package] version in Cargo.toml")
+        assert cargo_m is not None
+        cargo_ver = cargo_m.group(1)
+
+        pyproj_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        pyproj_m = re.search(
+            r"(?ms)^\[project\].*?^version\s*=\s*\"([^\"]+)\"",
+            pyproj_text,
+        )
+        self.assertIsNotNone(pyproj_m, "Missing [project] version in pyproject.toml")
+        assert pyproj_m is not None
+        pyproj_ver = pyproj_m.group(1)
+
+        plugin_dir = REPO_ROOT / ".claude-plugin"
+        pl = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+        mp = json.loads((plugin_dir / "marketplace.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(cargo_ver, pyproj_ver, "Cargo.toml and pyproject.toml versions diverged")
+        self.assertEqual(cargo_ver, pl["version"], "Cargo.toml and plugin.json versions diverged")
+        self.assertEqual(
+            cargo_ver,
+            mp["metadata"]["version"],
+            "Cargo.toml and marketplace.json metadata.version diverged",
+        )
+        self.assertEqual(
+            cargo_ver,
+            mp["plugins"][0]["version"],
+            "Cargo.toml and marketplace.json plugins[0].version diverged",
+        )
+
     def test_assets_templates_match_real_gehi_schemas(self) -> None:
         # 1. SelectionRule JSON templates
         yearly = json.loads((ASSETS_DIR / "rules_yearly.json").read_text(encoding="utf-8"))

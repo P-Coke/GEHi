@@ -15,7 +15,7 @@
 - **高速低占用**：BoringSSL HTTP/2 多出口代理池 + BBR 跨会话热启动；默认零重编码 **`jpeg-passthrough`** GeoTIFF（启用像素修改时自动降级 `deflate`）；纯 Rust 流式分块金字塔/COG；默认仅持久化元数据缓存（`--cache meta`）。
 - **双源全链路对齐**：`dates`、`catalog`、`plan`、`download`、`read_array`、`dump` 与混源 `batch` 统一支持 `--source google|wayback|all`。
 - **查片 → 挑片 → 下片**：原生多格式矢量（`.geojson`/`.shp`/`.gpkg`/`.kml`/`.kmz`/`.wkt`）自动转 WGS84，导出 `catalog.csv` 与覆盖矩阵，支持 `--spec` 声明式规则、滑动窗口批调度与毫秒级 `--resume`。
-- **云原生与 GIS 交付**：无损多时相 `--pack gpkg|mbtiles`、`--cog`/`--overviews` 及内置 **STAC 1.0.0** 导出（`--stac` / `--out-stac` / `gehi.export_stac`）。
+- **云原生与 GIS 交付**：无损多时相 `--pack gpkg|mbtiles`、`--cog`/`--overviews`、内置 **STAC 1.0.0** 导出（`--stac` / `--out-stac` / `gehi.export_stac`），以及面向 QGIS/桌面 GIS 实时交互浏览的本地 **`gehi serve`** XYZ/WMTS（512px 96 DPI）瓦片与控制面服务。
 - **Agent 原生设计**：stdout 单行 JSON 信封、确定性退出码（`0/2/3/4/5/6/7/130`）、`--max-tiles 5000` 护栏及超轻量渐进式 Agent Skill。
 
 ## 安装
@@ -45,6 +45,9 @@ gehi dates --bbox 116.385,39.900,116.400,39.915 -z 17 --source all --from 2018-0
 
 # 3. 下载零重编码 GeoTIFF 并附带 STAC 1.0.0 元数据
 gehi download --bbox 116.385,39.900,116.400,39.915 -z 18 --date 2024-12-07 --stac -o scene.tif
+
+# 4. 启动本地 XYZ / WMTS（512px 96 DPI）实时瓦片与控制面服务供 QGIS 接入
+gehi serve --port 8765 --no-auth
 ```
 
 ```python

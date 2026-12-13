@@ -13,8 +13,9 @@
 ## Build & Test
 
 ```bash
-# 1. Build release CLI binary (`target/release/gehi` or `gehi.exe`)
-cargo build --release -p gehi-cli
+# 1. Build release CLI binary (`target/release-cli/gehi` or `gehi.exe`, slimmed with panic=abort)
+cargo build --profile release-cli -p gehi-cli
+# (Windows MSVC release link-time stripping: $env:RUSTFLAGS="-C link-arg=/OPT:REF -C link-arg=/OPT:ICF")
 
 # 2. Build & install Python abi3-py39 wheel (Python 3.9–3.13+)
 maturin build --release -m crates/gehi-py/Cargo.toml --out target/wheels
@@ -36,8 +37,9 @@ GEHi/
 ├── pyproject.toml              # maturin abi3-py39 wheel, ruff & mypy config
 ├── .claude-plugin/             # Claude Code plugin & marketplace manifests
 ├── crates/
-│   ├── gehi-core/              # Core async engine: Keyhole, Wayback, vector, egress, cache, raster, COG, STAC
-│   ├── gehi-cli/               # Agent-native JSON CLI (`gehi`)
+│   ├── gehi-core/              # Core async engine: Keyhole, Wayback, vector, egress, cache, raster, interactive XYZ, COG, STAC
+│   ├── gehi-server/            # Local HTTP XYZ/WMTS tile & control-plane server (`axum`, Single-Flight L1, PriorityGate, SSE jobs)
+│   ├── gehi-cli/               # Agent-native JSON CLI (`gehi`) & `gehi serve` daemon
 │   └── gehi-py/                # PyO3 abi3-py39 Python extension (`gehi._gehi`)
 ├── python/                     # Python package, .pyi type stubs, pytest & skill contract suites
 ├── examples/                   # Runnable Python workflow examples

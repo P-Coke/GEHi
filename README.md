@@ -15,7 +15,7 @@ High-performance Rust engine, Agent-native JSON CLI, and `abi3-py39` Python SDK 
 - **Fast & Lean**: BoringSSL HTTP/2 multi-proxy pool with BBR warm-start, zero-reencode **`jpeg-passthrough`** GeoTIFF by default (auto-falls back to `deflate` when modifying pixels), streaming pure-Rust COG overviews, and metadata-only default cache (`--cache meta`).
 - **Dual Sources**: Unified `--source google|wayback|all` across `dates`, `catalog`, `plan`, `download`, `read_array`, `dump`, and mixed-source `batch`.
 - **Catalog → Filter → Batch**: Multi-format vectors (`.geojson`/`.shp`/`.gpkg`/`.kml`/`.kmz`/`.wkt`), `catalog.csv` + coverage matrix, declarative `--spec` rules, sliding-window scheduler, and millisecond `--resume`.
-- **Cloud-Native & GIS-Ready**: Lossless multi-temporal `--pack gpkg|mbtiles`, `--cog` / `--overviews`, and built-in **STAC 1.0.0** export (`--stac` / `--out-stac` / `gehi.export_stac`).
+- **Cloud-Native & GIS-Ready**: Lossless multi-temporal `--pack gpkg|mbtiles`, `--cog` / `--overviews`, built-in **STAC 1.0.0** export (`--stac` / `--out-stac` / `gehi.export_stac`), and a local **`gehi serve`** HTTP XYZ/WMTS 512px tile & control-plane server for real-time QGIS/desktop GIS browsing.
 - **Agent-Native**: Single-line JSON stdout envelope, deterministic exit codes (`0/2/3/4/5/6/7/130`), `--max-tiles 5000` guardrail, and a lean progressive-disclosure Agent Skill.
 
 ## Install
@@ -45,6 +45,9 @@ gehi dates --bbox 116.385,39.900,116.400,39.915 -z 17 --source all --from 2018-0
 
 # Download zero-reencode GeoTIFF + STAC 1.0.0 Item
 gehi download --bbox 116.385,39.900,116.400,39.915 -z 18 --date 2024-12-07 --stac -o scene.tif
+
+# Start local XYZ / WMTS (512px 96 DPI) tile & control-plane server for QGIS
+gehi serve --port 8765 --no-auth
 ```
 
 ```python

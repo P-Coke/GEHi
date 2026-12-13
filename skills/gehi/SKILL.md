@@ -28,6 +28,7 @@ JSON stdout (`ok/data/error/telemetry`); progress on stderr.
 | Check dates | `gehi dates --source all`; `references/recipes.md` |
 | Single-AOI download / COG / GPKG / STAC | `gehi plan` → `gehi download`; `references/recipes.md` |
 | Multi-polygon / multi-year batch | `gehi catalog` → `scripts/summarize_catalog.py` → `gehi batch`; `assets/` |
+| Local XYZ/WMTS tile server (QGIS) | `gehi serve`; `references/recipes.md` |
 | NumPy / GeoPandas / Python SDK | `references/python-api.md` |
 | Checkpoints, source choice & QC | `references/workflow.md` |
 | Non-zero exit (`2/3/4/5/6/7/130`) | `references/troubleshooting.md` |

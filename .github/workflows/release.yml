@@ -43,30 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native build dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          DEPS="cmake ninja-build clang libclang-dev perl"
-          if [ "$(uname -m)" = "x86_64" ]; then
-            DEPS="$DEPS nasm"
-          fi
-          sudo apt-get install -y $DEPS
-
-      - name: Install native build dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake ninja nasm
-
-      - name: Install native build dependencies (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install -y nasm strawberryperl
-          echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          if (Test-Path "C:\Program Files\LLVM\bin") {
-            echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          }
+      - uses: ./.github/actions/setup-native-deps
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -74,22 +51,29 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release CLI
-        run: cargo build --release --target ${{ matrix.target }} -p gehi-cli
+      - name: Build release CLI (Unix)
+        if: runner.os != 'Windows'
+        run: cargo build --profile release-cli --target ${{ matrix.target }} -p gehi-cli
+
+      - name: Build release CLI (Windows)
+        if: runner.os == 'Windows'
+        env:
+          RUSTFLAGS: "-C link-arg=/OPT:REF -C link-arg=/OPT:ICF"
+        run: cargo build --profile release-cli --target ${{ matrix.target }} -p gehi-cli
 
       - name: Package binary (Unix)
         if: runner.os != 'Windows'
         run: |
           mkdir -p release-artifacts
           tar -czf "release-artifacts/gehi-${{ matrix.target }}.tar.gz" \
-            -C "target/${{ matrix.target }}/release" "${{ matrix.bin_name }}"
+            -C "target/${{ matrix.target }}/release-cli" "${{ matrix.bin_name }}"
 
       - name: Package binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          Compress-Archive -Path "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" `
+          Compress-Archive -Path "target/${{ matrix.target }}/release-cli/${{ matrix.bin_name }}" `
             -DestinationPath "release-artifacts/gehi-${{ matrix.target }}.zip" -Force
 
       - uses: actions/upload-artifact@v4
@@ -122,20 +106,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native build dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake ninja nasm
-
-      - name: Install native build dependencies (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install -y nasm strawberryperl
-          echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          if (Test-Path "C:\Program Files\LLVM\bin") {
-            echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          }
+      - uses: ./.github/actions/setup-native-deps
+        with:
+          install-linux: "false"
 
       - uses: actions/setup-python@v5
         with:

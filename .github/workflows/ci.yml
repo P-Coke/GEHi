@@ -34,26 +34,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native build dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libclang-dev nasm perl
-
-      - name: Install native build dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake ninja nasm
-
-      - name: Install native build dependencies (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install -y nasm strawberryperl
-          echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          if (Test-Path "C:\Program Files\LLVM\bin") {
-            echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          }
+      - uses: ./.github/actions/setup-native-deps
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -83,26 +64,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install native build dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake ninja-build clang libclang-dev nasm perl
-
-      - name: Install native build dependencies (macOS)
-        if: runner.os == 'macOS'
-        run: brew install cmake ninja nasm
-
-      - name: Install native build dependencies (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install -y nasm strawberryperl
-          echo "C:\Strawberry\perl\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          if (Test-Path "C:\Program Files\LLVM\bin") {
-            echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-          }
+      - uses: ./.github/actions/setup-native-deps
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
