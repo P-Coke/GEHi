@@ -61,23 +61,52 @@ GEHi/
 │   │       └── error.rs        # GEHI_* 结构化错误码与退出码映射
 │   ├── gehi-cli/               # `gehi` 命令行二进制（Agent JSON 信封 + 文本模式）
 │   └── gehi-py/                # PyO3 绑定层（暴露高/中/低三级 Python API）
+├── .claude-plugin/             # Claude Code 插件与市场清单（marketplace.json / plugin.json）
 ├── python/
 │   ├── gehi/                   # Python 包入口（__init__.py, _gehi.pyi, py.typed）
-│   └── tests/                  # pytest 单元测试
+│   └── tests/                  # pytest 与 Skill 契约测试
 └── skills/
-    └── gehi/                   # 面向 AI Agent 的渐进式披露 Skill
-        ├── SKILL.md            # 超轻量入口（核心闭环、护栏与按需索引，<= 35 行）
-        └── references/
-            ├── recipes.md      # 8 个子命令模板、--proxy-file、--spec 与全局参数速查
-            ├── troubleshooting.md # 退出码、GEHI_* 故障自愈、多代理与断点续传指南
-            └── python-api.md   # 三层 Python SDK 速查（仅写脚本时按需读取）
+    └── gehi/                   # 严格渐进式披露 AI Agent Skill（agentskills.io 规范）
+        ├── SKILL.md            # 极简路由入口（≤ 55 行 / ≤ 1.8 KB）
+        ├── scripts/            # 零依赖纯标准库脚本（ensure_gehi.py, summarize_catalog.py）
+        ├── assets/             # 经 Schema 校验的配置与选片规则模板
+        ├── references/         # 按需加载文档（workflow / recipes / python-api / troubleshooting）
+        └── evals/              # 正负向触发与工作流评测集
 ```
 
 ---
 
-## 编译与安装（Build & Installation）
+## 编译与安装（Installation）
 
-### 前置依赖
+### 方式一：AI Agent 一句话安装 Skill（推荐）
+
+在 Claude Code / Codex / Cursor / Antigravity / OpenCode 等任意 Agent 中直接输入：
+
+> 「帮我安装这个 skill `https://github.com/P-Coke/GEHi`」
+
+**Agent 可执行安装协议**：
+1. **安装 Skill 目录**（`skills/gehi/`）：
+   - 通用标准（推荐，覆盖 40+ Agent）：`npx skills add P-Coke/GEHi -g`
+   - Claude Code 原生插件：`/plugin marketplace add P-Coke/GEHi` → `/plugin install gehi@gehi`
+   - 无 Node 兜底：使用 `git clone --depth 1 --filter=blob:none --sparse https://github.com/P-Coke/GEHi.git` 拉取 `skills/gehi/` 并拷贝到对应目录（`.agents/skills/gehi`、`~/.claude/skills/gehi`、`~/.codex/skills/gehi`、`~/.cursor/skills/gehi`、`~/.gemini/config/skills/gehi`）。
+2. **自举 `gehi` 单文件 CLI（默认不碰任何 Python 环境，含 SHA-256 校验）**：
+   ```bash
+   python <skill_dir>/scripts/ensure_gehi.py --install cli
+   ```
+   *（仅在任务需要 NumPy/GeoPandas/自定义 Python 脚本时，才在项目虚拟环境按需执行 `pip install gehi`。）*
+
+### 方式二：PyPI 预编译 Wheel & GitHub Releases 二进制
+
+```bash
+# 直接从 PyPI 安装 Python SDK（abi3-py39，支持 Python 3.9–3.13+）
+pip install gehi
+```
+
+单文件 CLI 二进制（Windows / Linux x86_64 & ARM64 / macOS）可在 [GitHub Releases](https://github.com/P-Coke/GEHi/releases) 直接下载。
+
+### 方式三：从源码编译（Build from Source）
+
+#### 前置依赖
 
 - **Rust 工具链**：Rust ≥ `1.88`（Edition 2024）。
 - **BoringSSL 编译工具链**（`wreq` 依赖 `boring2` 从源码编译 BoringSSL）：
@@ -367,23 +396,18 @@ with gehi.Client() as client:
 
 ## AI Agent Skill 集成指南
 
-仓库内自带采用 **Progressive Disclosure（渐进式披露）** 结构的 AI Agent Skill 目录：[skills/gehi/](skills/gehi/)，入口 [SKILL.md](skills/gehi/SKILL.md) 保持在 ~31 行以内，仅保留核心闭环与硬护栏，详细参考按需读取：
+仓库自带符合 **`agentskills.io` 开放规范**、严格 **四层渐进式披露** 的 AI Agent Skill（[skills/gehi/](skills/gehi/)），同时配套 `.claude-plugin/` 清单以支持 Claude Code 插件市场一键安装。
 
-```text
-skills/gehi/
-├── SKILL.md                    # 超轻量入口（核心闭环、硬护栏与按需索引，<= 35 行）
-└── references/
-    ├── recipes.md              # 8 个子命令模板、--proxy-file、--spec 与全局参数速查
-    ├── troubleshooting.md      # 退出码（0/2/3/4/5/6/7/130）、GEHI_* 恢复、多代理与续传
-    └── python-api.md           # 三层 Python SDK 速查（仅编写 Python 脚本时读取）
-```
+- **L0 路由层**：`SKILL.md` YAML frontmatter（精准中英触发词 + 负向排除 Sentinel-2/Landsat/DEM/OSM）。
+- **L1 入口层**：`SKILL.md` 正文严控在 **≤ 55 行 / ≤ 1.8 KB**（仅含 Preflight、6 行意图路由表与 5 条硬护栏，CI 强制门禁防膨胀）。
+- **L2 按需层**：`references/{workflow,recipes,python-api,troubleshooting}.md` 与 `assets/` 模板，按需读取前 0 token 占用。
+- **L3 脚本层**：`scripts/ensure_gehi.py`（零依赖环境自检 + CLI 二进制 SHA-256 校验安装）与 `scripts/summarize_catalog.py`（大体积 JSON/CSV 高密度摘要器），直接执行不占上下文。
 
-### 集成方式
+### 安装方式
 
-1. 确保编译好的 `gehi`（或 `gehi.exe`）位于系统 `PATH` 中。
-2. 将整个 `skills/gehi/` 目录复制到所用 Agent 的 skills 发现路径中（或以符号链接挂载）：
-   - **Claude Code / Codex / Antigravity**：放入全局 skills 目录（如 `~/.claude/skills/gehi/`、`~/.gemini/config/skills/gehi/`）或项目级 `.claude/skills/gehi/`。
-   - **Cursor**：在规则/技能目录中挂载 `skills/gehi/` 并引用 `skills/gehi/SKILL.md`。
+- **通用一键安装（推荐）**：`npx skills add P-Coke/GEHi -g` 后执行 `python <skill_dir>/scripts/ensure_gehi.py --install cli`
+- **Claude Code 原生插件**：`/plugin marketplace add P-Coke/GEHi` → `/plugin install gehi@gehi`
+- **手工挂载**：将整个 `skills/gehi/` 复制到 `.agents/skills/gehi/`、`~/.claude/skills/gehi/`、`~/.codex/skills/gehi/`、`~/.cursor/skills/gehi/` 或 `~/.gemini/config/skills/gehi/`。
 
 ---
 

@@ -49,13 +49,43 @@ Measured on Windows x86_64 over a single local proxy (`--cache meta`, 0 throttle
 
 ## Installation
 
-### Prebuilt Releases (Recommended)
+### Install as AI Agent Skill (One-Sentence Install)
 
-Download prebuilt single-file CLI binaries (`gehi.exe` / `gehi`) or cross-platform `abi3-py39` Python wheels (`gehi-*.whl`) directly from [GitHub Releases](https://github.com/P-Coke/GEHi/releases):
+Tell your AI coding agent (Claude Code, Codex, Cursor, Antigravity, Windsurf, OpenCode, etc.):
+
+> *"Install this skill: https://github.com/P-Coke/GEHi"*
+
+**Agent-Executable Install Protocol** (for agents installing automatically):
+
+1. **Install the skill folder** (`skills/gehi/`):
+   - **Universal (`npx skills`, recommended — 40+ agents)**:
+     ```bash
+     npx skills add P-Coke/GEHi -g
+     ```
+   - **Claude Code native plugin**:
+     ```text
+     /plugin marketplace add P-Coke/GEHi
+     /plugin install gehi@gehi
+     ```
+   - **Zero-Node fallback** (copy `skills/gehi/` via git sparse-checkout into the target agent's skills directory — `.agents/skills/gehi`, `~/.claude/skills/gehi`, `~/.codex/skills/gehi`, `~/.cursor/skills/gehi`, or `~/.gemini/config/skills/gehi`):
+     ```bash
+     git clone --depth 1 --filter=blob:none --sparse https://github.com/P-Coke/GEHi.git /tmp/gehi-skill && \
+       git -C /tmp/gehi-skill sparse-checkout set skills/gehi
+     ```
+2. **Bootstrap the `gehi` CLI runtime** (single-file binary + `SHA256SUMS.txt` verification; touches zero Python environments):
+   ```bash
+   python <installed-skill-dir>/scripts/ensure_gehi.py --install cli
+   ```
+   *(If Python is unavailable, download the platform binary directly from [GitHub Releases](https://github.com/P-Coke/GEHi/releases). Only install the Python SDK via `pip install gehi` when a task requires NumPy/GeoPandas/custom Python scripts.)*
+
+### Python SDK (PyPI) & Prebuilt CLI Releases
 
 ```bash
-pip install gehi-1.1.0-cp39-abi3-*.whl
+# Python SDK (abi3-py39 wheel for Python 3.9–3.13+, Windows / Linux x86_64 & ARM64 / macOS)
+pip install gehi
 ```
+
+Download prebuilt single-file CLI binaries (`gehi.exe` / `gehi`) directly from [GitHub Releases](https://github.com/P-Coke/GEHi/releases).
 
 ### Build from Source
 
@@ -134,15 +164,16 @@ with gehi.Client(proxies=["http://127.0.0.1:10808"]) as client:  # default cache
 
 ```text
 GEHi/
-├── Cargo.toml                  # Rust workspace (v1.0.1, edition 2024, MSRV 1.88)
+├── Cargo.toml                  # Rust workspace (v1.1.0, edition 2024, MSRV 1.88)
 ├── pyproject.toml              # maturin abi3-py39 wheel config
+├── .claude-plugin/             # Claude Code plugin & marketplace manifests
 ├── crates/
 │   ├── gehi-core/              # Core async engine (Keyhole, Wayback, vector, egress, cache, raster, export)
 │   ├── gehi-cli/               # Agent-native JSON CLI (`gehi`)
 │   └── gehi-py/                # PyO3 abi3-py39 Python extension (`gehi._gehi`)
-├── python/                     # Python package, type stubs (.pyi), pytest suite
+├── python/                     # Python package, type stubs (.pyi), pytest & skill contract suites
 ├── examples/                   # Runnable Python workflow examples
-└── skills/gehi/                # Progressive-disclosure AI Agent Skill
+└── skills/gehi/                # Strict progressive-disclosure AI Agent Skill (scripts, assets, references, evals)
 ```
 
 Full Chinese documentation is available in [README_CN.md](README_CN.md), and AI Agent recipes/troubleshooting live under [skills/gehi/](skills/gehi/SKILL.md).

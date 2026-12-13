@@ -1,0 +1,14 @@
+[
+  {
+    "feature_id": null,
+    "rule": {
+      "kind": "yearly",
+      "from_year": 2018,
+      "to_year": 2024,
+      "season_from": [6, 1],
+      "season_to": [9, 30],
+      "pick": "best_coverage",
+      "min_coverage": 0.9
+    }
+  }
+]

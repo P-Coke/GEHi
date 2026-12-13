@@ -13,9 +13,6 @@ rust-version = "1.88"
 license = "MIT"
 authors = ["P-Coke <https://github.com/P-Coke>"]
 repository = "https://github.com/P-Coke/GEHi"
-homepage = "https://github.com/P-Coke/GEHi"
-documentation = "https://github.com/P-Coke/GEHi#readme"
-readme = "README.md"
 keywords = ["google-earth", "satellite", "geotiff", "gis", "wayback"]
 categories = ["command-line-utilities", "science::geo", "web-programming::http-client"]
 

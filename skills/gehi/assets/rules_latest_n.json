@@ -1,0 +1,10 @@
+[
+  {
+    "feature_id": null,
+    "rule": {
+      "kind": "latest_n",
+      "n": 3,
+      "min_coverage": 0.85
+    }
+  }
+]

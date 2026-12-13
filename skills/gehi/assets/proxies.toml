@@ -1,0 +1,13 @@
+include_direct = false
+
+[[egresses]]
+name = "proxy-1"
+proxy_url = "http://127.0.0.1:10808"
+connections = 8
+max_concurrency = 256
+
+[[egresses]]
+name = "proxy-2"
+proxy_url = "http://127.0.0.1:10809"
+connections = 8
+max_concurrency = 256

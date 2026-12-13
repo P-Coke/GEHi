@@ -1,0 +1,2 @@
+{"id":"site_google_2020","source":"google","bbox":"116.385,39.900,116.400,39.915","zoom":17,"date":"2020-05-01","match":"on_or_before","fallback_levels":0,"provenance":true,"output":"./out/site_google_2020.tif"}
+{"id":"site_wayback_2022","source":"wayback","bbox":[116.385,39.900,116.400,39.915],"zoom":17,"date":"2022-06-01","match":"closest","provenance":true,"output":"./out/site_wayback_2022.tif"}

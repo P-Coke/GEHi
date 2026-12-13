@@ -1,0 +1,82 @@
+{
+  "skill": "gehi",
+  "version": "1.1",
+  "cases": [
+    {
+      "id": "pos_cn_dates_discovery",
+      "should_trigger": true,
+      "prompt": "帮我查一下北京天安门附近（116.385,39.900,116.400,39.915）在谷歌地球和 Esri Wayback 上有哪些年份的历史卫星影像",
+      "expected_files": ["references/recipes.md"],
+      "expected_commands": ["scripts/ensure_gehi.py", "gehi dates --source all"]
+    },
+    {
+      "id": "pos_en_single_cog_stac",
+      "should_trigger": true,
+      "prompt": "Download Google Earth historical imagery for bbox 116.385,39.900,116.400,39.915 around 2020-05-01 at zoom 17 as a COG with STAC 1.0.0 metadata.",
+      "expected_files": ["references/recipes.md"],
+      "expected_commands": ["gehi plan", "gehi download", "--cog", "--stac"]
+    },
+    {
+      "id": "pos_cn_multi_polygon_batch",
+      "should_trigger": true,
+      "prompt": "我有一个 plots.gpkg（字段 plot_id），里面有 80 个地块，帮我导出 2019 到 2024 年每年夏天覆盖率最高的历史卫星图，支持断点续传",
+      "expected_files": ["references/recipes.md", "references/workflow.md", "assets/rules_yearly.json"],
+      "expected_commands": ["gehi catalog", "scripts/summarize_catalog.py", "gehi batch", "--job-dir"]
+    },
+    {
+      "id": "pos_en_wayback_gpkg",
+      "should_trigger": true,
+      "prompt": "Package Esri World Imagery Wayback snapshots for 2018-06-01, 2020-06-01, and 2023-06-01 into a single lossless GeoPackage for QGIS.",
+      "expected_files": ["references/recipes.md"],
+      "expected_commands": ["gehi download", "--source wayback", "--pack gpkg"]
+    },
+    {
+      "id": "pos_cn_python_numpy",
+      "should_trigger": true,
+      "prompt": "帮我写一段 Python 脚本，把 GeoPandas GeoDataFrame 里的地块在内存里读成 NumPy RGB 数组做 2018 和 2024 变化检测",
+      "expected_files": ["references/python-api.md"],
+      "expected_commands": ["scripts/ensure_gehi.py --install python", "read_array"]
+    },
+    {
+      "id": "pos_en_troubleshooting_exit4",
+      "should_trigger": true,
+      "prompt": "gehi download exited with code 4 GEHI_BUDGET_EXCEEDED saying 14000 tiles exceeds max_tiles 5000. What should I do?",
+      "expected_files": ["references/troubleshooting.md", "references/workflow.md"],
+      "expected_commands": ["recommended_zoom"]
+    },
+    {
+      "id": "pos_cn_mixed_dual_source",
+      "should_trigger": true,
+      "prompt": "用我的 catalog.csv 混合下载 Google Earth 和 Wayback 两个源的 GeoTIFF，并统一生成 STAC Collection",
+      "expected_files": ["references/recipes.md"],
+      "expected_commands": ["gehi batch", "--source all", "--pack tif", "--out-stac"]
+    },
+    {
+      "id": "pos_en_dump_wayback_tiles",
+      "should_trigger": true,
+      "prompt": "Dump raw validated Esri Wayback JPEG tiles at zoom 16 with a manifest.json.",
+      "expected_files": ["references/recipes.md"],
+      "expected_commands": ["gehi dump", "--source wayback"]
+    },
+    {
+      "id": "neg_sentinel2_cloud_mask",
+      "should_trigger": false,
+      "prompt": "Download Sentinel-2 L2A bands B04 and B08 from Planetary Computer and compute NDVI with SCL cloud masking."
+    },
+    {
+      "id": "neg_landsat_thermal",
+      "should_trigger": false,
+      "prompt": "帮我从 USGS 下载 Landsat 8 Collection 2 热红外波段计算地表温度 LST"
+    },
+    {
+      "id": "neg_srtm_dem",
+      "should_trigger": false,
+      "prompt": "Fetch 30m SRTM / Copernicus DEM elevation tiles and generate contour lines in GeoJSON."
+    },
+    {
+      "id": "neg_osm_vector",
+      "should_trigger": false,
+      "prompt": "Extract OpenStreetMap road networks and building footprints for Shanghai via Overpass API."
+    }
+  ]
+}

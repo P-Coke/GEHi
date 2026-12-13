@@ -26,7 +26,7 @@ Native PyO3 (`abi3-py39`) wheel exposing `gehi.Client`, multi-format vector read
 | `client.query_point(lon, lat, min_zoom, max_zoom=None, fallback_levels=0, source="google") -> dict` | Discover capture dates at a point (`lon` first!). |
 | `client.query_availability(aoi, zoom, date_from=None, date_to=None, min_coverage=0.0, include_geojson=False, fallback_levels=0, source="google") -> dict` | Discover AOI capture dates & `coverage_ratio`. |
 | `client.query_catalog(features, zoom, source="google", date_from=None, date_to=None, min_coverage=0.0, provider_include=None, provider_exclude=None, fallback_levels=0, max_tiles=None, force_no_limit=False, id_field=None, out_csv=None, out_matrix=None) -> dict` | Joint BFS catalog across many features; optionally writes `catalog.csv` & Year × Feature matrix CSV. |
-| `client.compile_selection(catalog_or_features, rules, zoom=None, out_dir=".", features=None, ...) -> list[BatchTaskSpec]` | Compile declarative `SelectionRuleSpec` rules (`yearly`, `date_window`, `exact_dates`, `latest_n`, optional `preferred_sources`) into batch tasks. |
+| `client.compile_selection(catalog_or_features, rules, zoom=None, out_dir=".", features=None, ...) -> list[BatchTaskSpec]` | Compile declarative `SelectionRuleSpec` rules (`yearly`, `date_window`, `exact_dates`, `latest_n`) into batch tasks. |
 | `client.compile_from_catalog_csv(csv_path, features, zoom=None, out_dir=".", ...) -> list[BatchTaskSpec]` | Compile human-edited `catalog.csv` (`select==1`) into batch tasks (preserving per-row `source`). |
 | `client.plan(aoi, zoom, date=None, match_policy="on_or_before", fallback_levels=0, max_tiles=None, max_date_diff_days=None, force_no_limit=False, source="google") -> dict` | Dry-run tile plan for Google Earth or Esri Wayback (zero imagery HTTP requests). |
 | `client.download_geotiff(aoi, zoom, date, out_path, ..., source="google", pack="tif", overviews=False, cog=False, max_raster_mb=None, compression="jpeg_passthrough", alpha=False, clip_aoi=False, target_crs=None, preview_png=None, provenance_json=None, stac_json=None, world_file=False, overwrite=False, progress_cb=None) -> dict` | Export GeoTIFF (Google `EPSG:4326` or Wayback `EPSG:3857`; default `jpeg_passthrough` with auto-`deflate` fallback; streaming pure-Rust `overviews`/`cog`), GPKG, or MBTiles + optional preview PNG, provenance JSON, and STAC 1.0.0 Item (`stac_json=True` or custom path). |
@@ -68,7 +68,6 @@ with gehi.Client(cache_mode="meta", proxy_file="proxies.toml") as client:
             "kind": "latest_n",
             "n": 2,
             "min_coverage": 0.85,
-            "preferred_sources": ["google", "wayback"],
         }],
         out_dir="out/tifs", features=features,
     )

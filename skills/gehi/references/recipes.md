@@ -135,7 +135,7 @@ gehi batch --manifest ./catalog.csv --aoi ./plots.shp --id-field plot_id \
   --source all --out-dir ./out/tifs/ --resume ./job_ledger/ --retry-only-retryable
 ```
 
-**Declarative `--spec` (`rules.json`) examples** (`kind`: `yearly` | `date_window` | `exact_dates` | `latest_n`; `pick`: `best_coverage` | `latest` | `all` | `{"closest_to":"YYYY-MM-DD"}`; optional `preferred_sources`: `["google", "wayback"]`):
+**Declarative `--spec` (`rules.json`) examples** (ready-to-use validated templates live in `assets/rules_yearly.json` and `assets/rules_latest_n.json`; `kind`: `yearly` | `date_window` | `exact_dates` | `latest_n`; `pick`: `best_coverage` | `latest` | `all` | `{"closest_to":"YYYY-MM-DD"}`; pass `--source all` on `gehi batch` for dual-source Google + Wayback compilation):
 
 ```json
 [
@@ -148,8 +148,7 @@ gehi batch --manifest ./catalog.csv --aoi ./plots.shp --id-field plot_id \
       "season_from": [6, 1],
       "season_to": [9, 30],
       "pick": "best_coverage",
-      "min_coverage": 0.9,
-      "preferred_sources": ["google", "wayback"]
+      "min_coverage": 0.9
     }
   },
   {
@@ -157,8 +156,7 @@ gehi batch --manifest ./catalog.csv --aoi ./plots.shp --id-field plot_id \
     "rule": {
       "kind": "latest_n",
       "n": 3,
-      "min_coverage": 0.85,
-      "preferred_sources": ["google", "wayback"]
+      "min_coverage": 0.85
     }
   }
 ]

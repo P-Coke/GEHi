@@ -116,7 +116,7 @@ jobs:
 
       - name: Lint & type-check Python package and examples
         run: |
-          ruff check python examples
+          ruff check python examples skills/gehi/scripts
           mypy python/gehi examples
 
       - name: Build abi3 wheel
@@ -127,4 +127,4 @@ jobs:
         run: |
           python -m py_compile examples/quick_download.py examples/batch_catalog_pipeline.py
           python -m pip install --force-reinstall dist/*.whl
-          pytest python/tests/test_gehi.py -v
+          pytest python/tests -v
