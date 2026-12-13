@@ -207,20 +207,17 @@ pub(super) fn parse_jsonl_tasks(path: &Path, args: &BatchArgs) -> Result<Vec<Bat
             max_raster_bytes,
         };
 
-        let task_source = match spec
-            .source
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("wayback" | "esri" | "esri_wayback") => ImagerySource::EsriWayback,
-            Some("google" | "google_earth") => ImagerySource::GoogleEarth,
-            Some(other) => {
-                return Err(GehiError::invalid_input(format!(
-                    "Invalid source '{other}' at line {line_no} in '{}'; expected 'google' or 'wayback'",
-                    path.display()
-                )));
-            }
+        let task_source = match spec.source.as_deref() {
+            Some(raw) => match ImagerySource::parse_str(raw) {
+                Ok(ImagerySource::GoogleEarth) => ImagerySource::GoogleEarth,
+                Ok(ImagerySource::EsriWayback) => ImagerySource::EsriWayback,
+                _ => {
+                    return Err(GehiError::invalid_input(format!(
+                        "Invalid source '{raw}' at line {line_no} in '{}'; expected 'google' or 'wayback'",
+                        path.display()
+                    )));
+                }
+            },
             None => match args.source {
                 crate::commands::args::CliSource::Wayback => ImagerySource::EsriWayback,
                 _ => ImagerySource::GoogleEarth,

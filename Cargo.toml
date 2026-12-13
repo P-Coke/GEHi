@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/gehi-core",
+    "crates/gehi-server",
     "crates/gehi-cli",
     "crates/gehi-py",
 ]
@@ -18,7 +19,8 @@ categories = ["command-line-utilities", "science::geo", "web-programming::http-c
 
 [workspace.dependencies]
 gehi-core = { path = "crates/gehi-core" }
-tokio = { version = "1.54.1", features = ["full"] }
+gehi-server = { path = "crates/gehi-server" }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "net", "io-util", "sync", "time", "signal", "macros"] }
 wreq = { version = "0.16.5", features = ["gzip", "deflate", "brotli", "zstd", "socks", "system-proxy"] }
 wreq-util = { version = "0.2.1", features = ["emulation"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
@@ -29,9 +31,16 @@ sha2 = "0.11.3"
 dashmap = "6.2.1"
 bytes = "1.12.2"
 zune-jpeg = "0.5.15"
+turbojpeg = { version = "1.5.1", default-features = false, features = ["cmake", "require-simd"] }
 tiff-writer = "0.11.1"
 tiff-core = "0.11.1"
+zstd = "0.14"
 png = "0.17"
+axum = { version = "0.8.9", features = ["tokio", "http1", "json", "query"] }
+tower-http = { version = "0.6.11", features = ["cors", "trace"] }
+arc-swap = "1.9.5"
+futures-util = "0.3"
+rand = "0.10.5"
 geo = "0.34.0"
 geo-types = "0.7.21"
 geojson = { version = "1.0.0", features = ["geo-types"] }
@@ -55,6 +64,49 @@ pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py39"] }
 numpy = "0.30.0"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.package."*"]
+opt-level = "s"
+
+[profile.release.package.gehi-core]
+opt-level = 3
+
+[profile.release.package.turbojpeg]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.zlib-rs]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.mimalloc]
+opt-level = 3
+
+[profile.release.package.libmimalloc-sys]
+opt-level = 3
+
+[profile.release.package.turbojpeg-sys]
+opt-level = 3
+
+[profile.release.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.release.package.zstd-sys]
+opt-level = 3
+
+[profile.release.package.btls-sys]
+opt-level = 3
+
+[profile.release-cli]
+inherits = "release"
+panic = "abort"

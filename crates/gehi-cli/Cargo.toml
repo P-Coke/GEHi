@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 gehi-core.workspace = true
+gehi-server.workspace = true
 mimalloc.workspace = true
 clap.workspace = true
 tokio.workspace = true

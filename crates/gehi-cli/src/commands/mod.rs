@@ -8,6 +8,7 @@ pub mod download;
 pub mod dump;
 pub mod helpers;
 pub mod plan;
+pub mod serve;
 
 pub use args::{Cli, Command, GlobalArgs};
 
@@ -41,6 +42,7 @@ pub async fn execute(
         Command::Batch(args) => batch::exec_batch(global, args, cancel, &mut warnings).await,
         Command::Dump(args) => dump::exec_dump(global, args, cancel, &mut warnings).await,
         Command::Cache(args) => cache::exec_cache(global, args, &mut warnings).await,
+        Command::Serve(_) => unreachable!("Command::Serve is handled directly in main()"),
     }
 }
 

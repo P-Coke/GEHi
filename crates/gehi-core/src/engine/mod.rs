@@ -8,6 +8,7 @@ pub mod config;
 pub mod dbroot;
 pub mod download;
 pub mod dump;
+pub mod interactive;
 pub mod preview;
 pub mod query;
 pub mod resolve;
@@ -26,6 +27,9 @@ pub use config::{
     AvailabilityOptions, DateMatchPolicy, DownloadOptions, DumpOptions, EgressPoolConfig,
     EngineConfig, ImagerySource, ResolveOptions,
 };
+pub use interactive::{
+    EncodedXyzTile, TileIdentifyReport, ViewportQaGrid, XyzOutputFormat, XyzRenderOptions,
+};
 pub use resolve::select_date_candidates;
 pub use types::{
     AvailabilityResult, BatchDownloadTask, BatchTaskResult, DateCoverage, DbRootInfo, DoctorReport,
@@ -41,7 +45,9 @@ use crate::engine::resolve::compute_recommended_zoom;
 use crate::engine::types::{EngineTelemetry, LoadedDbRoot};
 use crate::error::{GehiError, Result};
 use crate::proto::DbRoot;
+use crate::raster::{RGB_TILE_BYTES, RgbTile};
 use crate::tile::{Aoi, KeyholeTile};
+use moka::future::Cache;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -50,11 +56,14 @@ use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, Semaphore};
 const MIN_TILE_FETCH_IN_FLIGHT: usize = 128;
 const MAX_TILE_FETCH_IN_FLIGHT_CAP: usize = 2048;
 
+pub(crate) type DecodedTileCacheKey = (String, u32, u32, bool);
+
 /// Primary 3-tier engine for Google Earth Historical Imagery (`gehi-core`).
 pub struct GehiEngine {
     pub(crate) config: EngineConfig,
     pub(crate) egress: Arc<EgressPool>,
     pub(crate) cache: Arc<CacheManager>,
+    pub(crate) decoded_tiles: Option<Cache<DecodedTileCacheKey, Arc<RgbTile>>>,
     pub(crate) bfs_metrics: Arc<BfsMetrics>,
     pub(crate) packet_fetcher: PacketFetcher,
     pub(crate) telemetry: Arc<EngineTelemetry>,
@@ -109,10 +118,23 @@ impl GehiEngine {
             Arc::clone(&bfs_metrics),
         );
 
+        let decoded_tiles = if cfg.l1_decoded_tile_mb > 0 {
+            let max_bytes = cfg.l1_decoded_tile_mb.saturating_mul(1024 * 1024);
+            Some(
+                Cache::builder()
+                    .max_capacity(max_bytes)
+                    .weigher(|_k: &DecodedTileCacheKey, _v: &Arc<RgbTile>| RGB_TILE_BYTES as u32)
+                    .build(),
+            )
+        } else {
+            None
+        };
+
         Ok(Self {
             config: cfg,
             egress,
             cache,
+            decoded_tiles,
             bfs_metrics,
             packet_fetcher,
             telemetry: Arc::new(EngineTelemetry::default()),
@@ -125,6 +147,24 @@ impl GehiEngine {
 
     pub fn config(&self) -> &EngineConfig {
         &self.config
+    }
+
+    /// Returns a shared reference to the engine's underlying [`EgressPool`] (for sharing with `WaybackClient`).
+    pub fn egress_pool(&self) -> Arc<EgressPool> {
+        Arc::clone(&self.egress)
+    }
+
+    /// Returns a shared reference to the engine's underlying [`CacheManager`] (for sharing with `WaybackClient`).
+    pub fn cache_manager(&self) -> Arc<CacheManager> {
+        Arc::clone(&self.cache)
+    }
+
+    /// Returns current `(entry_count, weighted_bytes)` of the optional decoded RGB L1 tile cache.
+    pub fn decoded_tile_cache_stats(&self) -> (u64, u64) {
+        match &self.decoded_tiles {
+            Some(c) => (c.entry_count(), c.weighted_size()),
+            None => (0, 0),
+        }
     }
 
     /// Returns a snapshot of cumulative engine, BFS, tile, and egress metrics.
@@ -159,6 +199,9 @@ impl GehiEngine {
                 *self.dbroot.write().await = None;
                 *self.dbroot_sync.write().unwrap_or_else(|p| p.into_inner()) = None;
                 self.packet_fetcher.invalidate_parsed();
+                if let Some(ref c) = self.decoded_tiles {
+                    c.invalidate_all();
+                }
             }
             CacheClearScope::DbRoot => {
                 *self.dbroot.write().await = None;
@@ -167,12 +210,20 @@ impl GehiEngine {
             CacheClearScope::Packets => {
                 self.packet_fetcher.invalidate_parsed();
             }
-            CacheClearScope::Tiles | CacheClearScope::Negative => {}
+            CacheClearScope::Tiles => {
+                if let Some(ref c) = self.decoded_tiles {
+                    c.invalidate_all();
+                }
+            }
+            CacheClearScope::Negative => {}
         }
         self.cache.clear(scope).await
     }
 
     pub async fn flush(&self) -> Result<()> {
+        if let Some(ref c) = self.decoded_tiles {
+            c.run_pending_tasks().await;
+        }
         self.cache.flush().await
     }
 

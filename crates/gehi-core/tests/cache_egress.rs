@@ -1913,3 +1913,50 @@ async fn bbr_state_concurrent_with_meta_writes_zero_sqlite_locks() {
         "single-writer WAL actor must produce zero SQLite lock errors under concurrent packet + BBR writes"
     );
 }
+
+#[test]
+fn aimd_single_idle_connection_reset_preserves_window_and_cooldown_until_consecutive() {
+    let cfg = AimdConfig {
+        min_concurrency: 16,
+        initial_concurrency: 64,
+        max_concurrency: 256,
+        ..AimdConfig::default()
+    };
+    let mut ctrl = AimdController::new("idle-reset-test", cfg);
+    let t0 = Instant::now();
+    assert_eq!(ctrl.window(), 64);
+
+    // 1. First isolated idle H2 reset (e.g. GOAWAY on recycled connection): must NOT slash window or cooldown.
+    assert!(ctrl.try_acquire_at(t0));
+    ctrl.on_idle_connection_reset_at(t0);
+    assert_eq!(ctrl.window(), 64, "single idle reset must preserve window");
+    assert!(
+        !ctrl.is_in_cooldown_at(t0),
+        "single idle reset must not trigger global cooldown"
+    );
+    assert_eq!(ctrl.error_penalty(), 1.0);
+
+    // 2. Second consecutive reset: real persistent failure -> apply standard 0.75 backoff + cooldown.
+    assert!(ctrl.try_acquire_at(t0));
+    ctrl.on_idle_connection_reset_at(t0);
+    assert_eq!(ctrl.window(), 48, "consecutive resets must back off window");
+    assert!(
+        ctrl.is_in_cooldown_at(t0),
+        "consecutive resets must trigger cooldown"
+    );
+
+    // 3. After cooldown & a successful response, consecutive counter resets so a future isolated
+    //    idle reset is tolerated without shrinking window again.
+    let t1 = t0 + Duration::from_secs(2);
+    assert!(ctrl.try_acquire_at(t1));
+    ctrl.on_success_at(t1, 80.0, 20_000);
+    let w_after_ok = ctrl.window();
+    assert!(ctrl.try_acquire_at(t1));
+    ctrl.on_idle_connection_reset_at(t1);
+    assert_eq!(
+        ctrl.window(),
+        w_after_ok,
+        "isolated idle reset after recovery must preserve window"
+    );
+    assert!(!ctrl.is_in_cooldown_at(t1));
+}

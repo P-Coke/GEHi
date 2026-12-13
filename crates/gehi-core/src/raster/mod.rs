@@ -19,4 +19,8 @@ pub use geotiff::{
 };
 pub use resize::{ResampleMode, crop_and_upscale_parent};
 pub use tiff_ifd::{TiffIfdReader, TiffLayout};
-pub use xyz::{encode_rgba_png, render_xyz_rgba, xyz_tile_bounds};
+pub use xyz::{
+    RenderedXyzPixels, decode_encoded_xyz_to_rgba, encode_rgb_jpeg, encode_rgba_png,
+    encode_rgba_png_fast, point_patch_grid, render_separable_grid, render_xyz_pixels_fast,
+    render_xyz_pixels_fast_sized, render_xyz_rgba, xyz_tile_bounds,
+};

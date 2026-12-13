@@ -547,6 +547,14 @@ impl DecodedRgb {
             Self::Pooled(p) => p.as_rgb_tile(),
         }
     }
+
+    #[inline]
+    pub(crate) fn into_rgb_tile(self) -> RgbTile {
+        match self {
+            Self::Owned(t) => t,
+            Self::Pooled(p) => p.into_rgb_tile(),
+        }
+    }
 }
 
 pub(crate) type FetchedSourcePayloadEx =

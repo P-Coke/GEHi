@@ -3,7 +3,7 @@ mod output;
 
 use clap::Parser;
 use clap::error::ErrorKind;
-use commands::{Cli, cancelled_error, error_exit_code, execute};
+use commands::{Cli, Command, cancelled_error, error_exit_code, execute, serve};
 use gehi_core::{ErrorCode, GehiError};
 use output::{CommandTelemetry, OutputFormat, emit_error, emit_success};
 use std::sync::Arc;
@@ -50,12 +50,36 @@ async fn main() {
     let cmd_name = cli.command.name();
 
     let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
     let cancel_signal = Arc::clone(&cancel);
+    let cancel_notify_signal = Arc::clone(&cancel_notify);
     let signal_handle = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             cancel_signal.store(true, Ordering::SeqCst);
+            cancel_notify_signal.notify_waiters();
         }
     });
+
+    if let Command::Serve(ref serve_args) = cli.command {
+        let res = serve::run_serve(
+            &cli.global,
+            serve_args,
+            Arc::clone(&cancel),
+            Arc::clone(&cancel_notify),
+        )
+        .await;
+        signal_handle.abort();
+        if let Err(err) = res {
+            let code = error_exit_code(&err);
+            let telemetry = CommandTelemetry {
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                engine: None,
+            };
+            emit_error(format, cmd_name, &err, Vec::new(), telemetry);
+            std::process::exit(code);
+        }
+        return;
+    }
 
     let exec = execute(&cli.global, &cli.command, Arc::clone(&cancel)).await;
     signal_handle.abort();

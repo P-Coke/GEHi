@@ -158,9 +158,9 @@ pub struct GlobalArgs {
     #[arg(long = "no-proxy", global = true, default_value_t = false)]
     pub no_proxy: bool,
 
-    /// Cache mode: meta (default, meta.sqlite only), full (+ tiles.sqlite), or off (L1 RAM only)
-    #[arg(long = "cache", global = true, value_enum, default_value_t = CliCacheMode::Meta)]
-    pub cache: CliCacheMode,
+    /// Cache mode: meta (default for CLI), full (default for `serve`, + tiles.sqlite), or off (L1 RAM only)
+    #[arg(long = "cache", global = true, value_enum)]
+    pub cache: Option<CliCacheMode>,
 
     /// Persistent cache directory (default: platform cache dir e.g. %LOCALAPPDATA%/gehi/cache)
     #[arg(
@@ -171,24 +171,18 @@ pub struct GlobalArgs {
     )]
     pub cache_dir: Option<PathBuf>,
 
-    /// Maximum tile cache size in GiB (used in full cache mode)
+    /// Maximum tile cache size in GiB (used in full cache mode; default: 10.0 CLI / 2.0 serve)
     #[arg(
         long = "max-cache-gb",
         global = true,
         env = "GEHI_MAX_CACHE_GB",
-        default_value_t = 10.0,
         value_name = "F64"
     )]
-    pub max_cache_gb: f64,
+    pub max_cache_gb: Option<f64>,
 
-    /// Number of persistent HTTP/2 connections per egress (1..=16)
-    #[arg(
-        long = "connections",
-        global = true,
-        default_value_t = 8,
-        value_name = "N"
-    )]
-    pub connections: usize,
+    /// Number of persistent HTTP/2 connections per egress (1..=16; default: 8 CLI / 2 serve)
+    #[arg(long = "connections", global = true, value_name = "N")]
+    pub connections: Option<usize>,
 
     /// Minimum per-egress AIMD concurrency window
     #[arg(long = "min-concurrency", global = true, value_name = "N")]
@@ -227,6 +221,18 @@ impl GlobalArgs {
         } else {
             self.format
         }
+    }
+
+    pub fn effective_cache_mode(&self, default: CacheMode) -> CacheMode {
+        self.cache.map(Into::into).unwrap_or(default)
+    }
+
+    pub fn effective_max_cache_gb(&self, default: f64) -> f64 {
+        self.max_cache_gb.unwrap_or(default)
+    }
+
+    pub fn effective_connections(&self, default: usize) -> usize {
+        self.connections.unwrap_or(default)
     }
 }
 
@@ -274,6 +280,9 @@ pub enum Command {
 
     /// Inspect, prune, or clear local caches
     Cache(CacheArgs),
+
+    /// Run a local high-performance HTTP XYZ tile and control-plane server (for QGIS / GIS apps)
+    Serve(ServeArgs),
 }
 
 impl Command {
@@ -291,6 +300,7 @@ impl Command {
                 CacheSubcommand::Prune(_) => "cache.prune",
                 CacheSubcommand::Clear(_) => "cache.clear",
             },
+            Self::Serve(_) => "serve",
         }
     }
 }
@@ -757,4 +767,47 @@ pub struct CacheClearArgs {
     /// Cache scope to clear: all, meta, tiles (also dbroot, packets, negative)
     #[arg(long = "scope", value_enum)]
     pub scope: CliCacheClearScope,
+}
+
+#[derive(Debug, Args)]
+pub struct ServeArgs {
+    /// Bind interface IP address (default: 127.0.0.1)
+    #[arg(long = "host", default_value = "127.0.0.1", value_name = "IP")]
+    pub host: String,
+
+    /// Bind TCP port (default: 0 for OS-assigned ephemeral port)
+    #[arg(long = "port", default_value_t = 0, value_name = "PORT")]
+    pub port: u16,
+
+    /// Explicit authentication token (if omitted and --no-auth is false, a random 32-char hex token is generated)
+    #[arg(long = "token", value_name = "TOKEN")]
+    pub token: Option<String>,
+
+    /// Disable local authentication token check (loopback hosts only unless --allow-insecure-remote is set)
+    #[arg(long = "no-auth", default_value_t = false)]
+    pub no_auth: bool,
+
+    /// Explicitly allow combining --no-auth with a non-loopback --host (exposes file export and proxy config endpoints)
+    #[arg(long = "allow-insecure-remote", default_value_t = false)]
+    pub allow_insecure_remote: bool,
+
+    /// Exit cleanly as soon as stdin reaches EOF (prevents zombie processes when parent QGIS exits/crashes)
+    #[arg(long = "watch-stdin", default_value_t = false)]
+    pub watch_stdin: bool,
+
+    /// In-memory rendered XYZ tile L1 cache budget in MiB (default: 256)
+    #[arg(long = "l1-rendered-mb", default_value_t = 256, value_name = "MB")]
+    pub l1_rendered_mb: u64,
+
+    /// In-memory decoded 256x256 RGB tile L1 cache budget in MiB (default: 96)
+    #[arg(long = "l1-decoded-mb", default_value_t = 96, value_name = "MB")]
+    pub l1_decoded_mb: u64,
+
+    /// Default TurboJPEG SIMD encoding quality for opaque tiles (40..=100, default: 88)
+    #[arg(long = "tile-quality", default_value_t = 88, value_name = "Q")]
+    pub tile_quality: u8,
+
+    /// Skip background dbRoot.v5 and Esri Wayback catalog pre-warming on startup
+    #[arg(long = "no-prewarm", default_value_t = false)]
+    pub no_prewarm: bool,
 }

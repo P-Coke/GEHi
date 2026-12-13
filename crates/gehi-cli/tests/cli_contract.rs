@@ -1039,3 +1039,100 @@ fn batch_source_all_rejects_gpkg_and_resumes_mixed_dual_source_offline() {
     assert_eq!(j_res["data"]["results"][0]["ok"], true);
     assert_eq!(j_res["data"]["results"][1]["ok"], true);
 }
+
+#[test]
+fn serve_handshake_health_and_watch_stdin_clean_exit() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new().unwrap();
+    let mut child = Command::new(gehi_bin())
+        .args([
+            "--cache",
+            "off",
+            "--cache-dir",
+            tmp.path().to_str().unwrap(),
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--watch-stdin",
+            "--no-prewarm",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gehi serve");
+
+    let mut stdin_pipe = child.stdin.take().expect("piped stdin");
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut reader = BufReader::new(stdout_pipe);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .expect("read serve handshake line");
+
+    let handshake: serde_json::Value =
+        serde_json::from_str(line.trim()).expect("valid serve handshake JSON");
+    assert_eq!(handshake["status"], "ready");
+    assert_eq!(handshake["api_version"], 1);
+    let port = handshake["port"].as_u64().expect("bound port") as u16;
+    assert!(port > 0);
+    let token = handshake["token"]
+        .as_str()
+        .expect("generated auth token")
+        .to_owned();
+    assert_eq!(token.len(), 32);
+
+    // Probe /api/health over loopback TCP with X-GEHi-Token header
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to gehi serve");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    write!(
+        stream,
+        "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-GEHi-Token: {token}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).unwrap();
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 200 OK"),
+        "expected 200 OK from /api/health, got: {raw_resp}"
+    );
+    assert!(raw_resp.contains("\"api_version\":1"));
+
+    // Closing parent stdin triggers clean shutdown via --watch-stdin
+    let _ = stdin_pipe.flush();
+    drop(stdin_pipe);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait gehi serve") {
+            break st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "gehi serve did not exit cleanly within 5s after stdin EOF"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+fn serve_rejects_non_loopback_host_with_no_auth_unless_explicitly_allowed() {
+    let tmp = TempDir::new().unwrap();
+    let out = run_gehi(
+        &["serve", "--host", "0.0.0.0", "--port", "0", "--no-auth"],
+        tmp.path(),
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let json = parse_stdout_json(&out);
+    assert_envelope_shape(&json, false, "serve");
+    assert_eq!(json["error"]["code"], "GEHI_INVALID_INPUT");
+}

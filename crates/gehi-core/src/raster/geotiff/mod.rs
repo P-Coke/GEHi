@@ -71,6 +71,34 @@ impl Compression {
             Self::None => "none",
         }
     }
+
+    /// Parses canonical GeoTIFF compression names (`jpeg-passthrough`, `deflate`, `zstd`, `lzw`,
+    /// `jpeg`/`jpg`, `none`/`uncompressed`), returning `(Compression, jpeg_passthrough)`.
+    pub fn parse_with_passthrough(raw: &str, jpeg_quality: u8) -> Result<(Self, bool)> {
+        match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+            "jpeg-passthrough" => Ok((Self::Deflate, true)),
+            "deflate" => Ok((Self::Deflate, false)),
+            "zstd" => Ok((Self::Zstd, false)),
+            "lzw" => Ok((Self::Lzw, false)),
+            "jpeg" | "jpg" => {
+                if !(1..=100).contains(&jpeg_quality) {
+                    return Err(GehiError::invalid_input(format!(
+                        "jpeg_quality must be in 1..=100, got {jpeg_quality}"
+                    )));
+                }
+                Ok((
+                    Self::Jpeg {
+                        quality: jpeg_quality,
+                    },
+                    false,
+                ))
+            }
+            "none" | "uncompressed" => Ok((Self::None, false)),
+            other => Err(GehiError::invalid_input(format!(
+                "Unknown compression '{other}'; expected one of: jpeg-passthrough, deflate, zstd, lzw, jpeg, none"
+            ))),
+        }
+    }
 }
 
 /// BigTIFF output selection policy.

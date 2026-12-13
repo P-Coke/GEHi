@@ -857,13 +857,11 @@ pub fn compile_from_catalog_csv(
             ))
         })?;
 
-        let source = match row
-            .source
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("wayback" | "esri" | "esri_wayback") => ImagerySource::EsriWayback,
+        let source = match row.source.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => match ImagerySource::parse_str(raw) {
+                Ok(ImagerySource::EsriWayback) => ImagerySource::EsriWayback,
+                _ => ImagerySource::GoogleEarth,
+            },
             _ => ImagerySource::GoogleEarth,
         };
 

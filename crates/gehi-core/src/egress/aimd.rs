@@ -638,7 +638,30 @@ impl AimdController {
         }
     }
 
-    /// Records a transient transport/network error (timeout, reset, TLS, 5xx).
+    /// Records a transport reset on a recycled/idle HTTP/2 connection (`GOAWAY`, reset, broken pipe).
+    ///
+    /// A single isolated idle reset (`consecutive_network_errors == 1`) does **not** slash `window`
+    /// or trigger a global cooldown pause; once consecutive errors reach `>= 2`, normal backoff and
+    /// circuit-breaking apply.
+    pub fn on_idle_connection_reset(&mut self) {
+        self.on_idle_connection_reset_at(Instant::now());
+    }
+
+    pub fn on_idle_connection_reset_at(&mut self, now: Instant) {
+        self.inflight = self.inflight.saturating_sub(1);
+        self.total_requests += 1;
+        self.network_error_events += 1;
+        self.consecutive_network_errors = self.consecutive_network_errors.saturating_add(1);
+
+        if self.consecutive_network_errors < 2 {
+            // Isolated idle H2 reset: client has already been rebuilt; preserve concurrency window.
+            return;
+        }
+
+        self.apply_network_backoff_at(now);
+    }
+
+    /// Records a transient transport/network error (timeout, connect failure, 5xx).
     pub fn on_network_error(&mut self) {
         self.on_network_error_at(Instant::now());
     }
@@ -648,6 +671,10 @@ impl AimdController {
         self.total_requests += 1;
         self.network_error_events += 1;
         self.consecutive_network_errors = self.consecutive_network_errors.saturating_add(1);
+        self.apply_network_backoff_at(now);
+    }
+
+    fn apply_network_backoff_at(&mut self, now: Instant) {
         self.error_penalty =
             (self.error_penalty * ERROR_PENALTY_NETERR_MULT).min(ERROR_PENALTY_MAX);
 

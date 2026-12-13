@@ -1,260 +1,17 @@
-use super::aimd::{AimdConfig, AimdController, EgressMetrics};
-use super::allowlist::{validate_google_url, validate_wayback_url};
-use super::redact::{
-    egress_proxy_key, is_html_soft_block, redact_proxy_url, resolve_safe_wayback_redirect,
-    sanitize_error_text, should_rebuild_client,
+use super::EgressPool;
+use super::slot::{SlotPermitGuard, try_acquire_hedge_permit};
+use crate::egress::FetchOutcome;
+use crate::egress::allowlist::validate_google_url;
+use crate::egress::redact::{
+    is_html_soft_block, resolve_safe_wayback_redirect, sanitize_error_text, should_rebuild_client,
 };
-use super::{EgressConfig, FetchOutcome};
-use crate::cache::{BbrWarmState, CacheManager};
 use crate::error::{GehiError, Result};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 use tracing::{debug, warn};
-use wreq::{Client, Proxy, StatusCode};
-use wreq_util::Emulation;
+use wreq::StatusCode;
 
-struct EgressSlot {
-    config: EgressConfig,
-    timeout: Duration,
-    disable_system_proxy: bool,
-    clients: Vec<RwLock<Client>>,
-    /// Per-client generation counter (even = steady state, odd = rebuild in progress).
-    /// Prevents N-way rebuild stampedes when many H2 streams hit GOAWAY/reset simultaneously.
-    client_gens: Vec<AtomicU64>,
-    next_client: AtomicUsize,
-    aimd: Mutex<AimdController>,
-}
-
-impl EgressSlot {
-    fn new(
-        config: EgressConfig,
-        timeout: Duration,
-        disable_system_proxy: bool,
-        aimd_overrides: Option<AimdConfig>,
-    ) -> Result<Self> {
-        let k = config.connections.clamp(1, 16);
-        let mut clients = Vec::with_capacity(k);
-        let mut client_gens = Vec::with_capacity(k);
-        for _ in 0..k {
-            let client = build_wreq_client(&config, timeout, disable_system_proxy)?;
-            clients.push(RwLock::new(client));
-            client_gens.push(AtomicU64::new(0));
-        }
-
-        let mut aimd_cfg = aimd_overrides.unwrap_or_default();
-        aimd_cfg.min_concurrency = config.min_concurrency.max(1);
-        aimd_cfg.initial_concurrency = config.initial_concurrency;
-        aimd_cfg.max_concurrency = config.max_concurrency;
-        aimd_cfg.max_rps = config.max_rps;
-
-        let aimd = AimdController::new(config.name.clone(), aimd_cfg);
-
-        Ok(Self {
-            config,
-            timeout,
-            disable_system_proxy,
-            clients,
-            client_gens,
-            next_client: AtomicUsize::new(0),
-            aimd: Mutex::new(aimd),
-        })
-    }
-
-    fn pick_client(&self) -> (usize, u64, Client) {
-        let idx = self.next_client.fetch_add(1, Ordering::Relaxed) % self.clients.len();
-        let guard = self.clients[idx]
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let generation = self.client_gens[idx].load(Ordering::Acquire);
-        (idx, generation, guard.clone())
-    }
-
-    fn rebuild_client(&self, idx: usize, observed_gen: u64) -> bool {
-        // Odd generation means a rebuild is already in flight; skip redundant work.
-        if observed_gen & 1 == 1 {
-            return false;
-        }
-        // Only the single task that transitions `2k -> 2k + 1` performs the rebuild.
-        let in_flight_gen = observed_gen.wrapping_add(1);
-        if self.client_gens[idx]
-            .compare_exchange(
-                observed_gen,
-                in_flight_gen,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            return false;
-        }
-
-        let next_steady_gen = observed_gen.wrapping_add(2);
-        match build_wreq_client(&self.config, self.timeout, self.disable_system_proxy) {
-            Ok(fresh) => {
-                let mut guard = self.clients[idx]
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *guard = fresh;
-                self.client_gens[idx].store(next_steady_gen, Ordering::Release);
-                drop(guard);
-                debug!(
-                    egress = %self.config.name,
-                    client_idx = idx,
-                    generation = next_steady_gen,
-                    "rebuilt persistent wreq client after fatal transport error"
-                );
-                true
-            }
-            Err(err) => {
-                self.client_gens[idx].store(next_steady_gen, Ordering::Release);
-                let safe_err =
-                    sanitize_error_text(&err.to_string(), self.config.proxy_url.as_deref());
-                warn!(
-                    egress = %self.config.name,
-                    client_idx = idx,
-                    error = %safe_err,
-                    "failed to rebuild wreq client"
-                );
-                false
-            }
-        }
-    }
-}
-
-fn build_wreq_client(
-    config: &EgressConfig,
-    timeout: Duration,
-    disable_system_proxy: bool,
-) -> Result<Client> {
-    let connect_timeout = timeout.min(Duration::from_secs(15));
-    let mut builder = Client::builder()
-        .emulation(Emulation::Chrome147)
-        .redirect(wreq::redirect::Policy::none())
-        .timeout(timeout)
-        .connect_timeout(connect_timeout);
-
-    if let Some(ref proxy_url) = config.proxy_url {
-        let proxy = Proxy::all(proxy_url).map_err(|e| {
-            let safe_url = redact_proxy_url(proxy_url);
-            let safe_err = sanitize_error_text(&e.to_string(), Some(proxy_url));
-            GehiError::invalid_input(format!(
-                "invalid proxy URL '{}' for egress '{}': {safe_err}",
-                safe_url, config.name
-            ))
-        })?;
-        builder = builder.proxy(proxy);
-    } else if disable_system_proxy {
-        builder = builder.no_proxy();
-    }
-
-    builder.build().map_err(|e| {
-        let safe_err = sanitize_error_text(&e.to_string(), config.proxy_url.as_deref());
-        GehiError::network(format!(
-            "failed to build HTTP client for egress '{}': {safe_err}",
-            config.name
-        ))
-    })
-}
-
-struct SlotPermitGuard {
-    slot: Arc<EgressSlot>,
-    slot_notify: Arc<Notify>,
-    armed: bool,
-}
-
-impl SlotPermitGuard {
-    fn new(slot: Arc<EgressSlot>, slot_notify: Arc<Notify>) -> Self {
-        Self {
-            slot,
-            slot_notify,
-            armed: true,
-        }
-    }
-
-    fn finish_success(mut self, rtt_ms: f64, bytes: u64) {
-        self.armed = false;
-        let mut aimd = self
-            .slot
-            .aimd
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let old_window = aimd.window();
-        aimd.on_success(rtt_ms, bytes);
-        let grew = aimd.window() > old_window;
-        drop(aimd);
-        if grew {
-            // Window expanded by multiple permits; wake waiting tasks to saturate new capacity.
-            self.slot_notify.notify_waiters();
-        } else {
-            self.slot_notify.notify_one();
-        }
-    }
-
-    fn finish_not_found(mut self, rtt_ms: f64) {
-        self.armed = false;
-        let mut aimd = self
-            .slot
-            .aimd
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        aimd.on_not_found(rtt_ms);
-        drop(aimd);
-        self.slot_notify.notify_one();
-    }
-
-    fn finish_throttle(mut self) {
-        self.armed = false;
-        let mut aimd = self
-            .slot
-            .aimd
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        aimd.on_throttle();
-        let circuit_open = aimd.is_circuit_open();
-        drop(aimd);
-        if circuit_open {
-            self.slot_notify.notify_waiters();
-        } else {
-            self.slot_notify.notify_one();
-        }
-    }
-
-    fn finish_network_error(mut self) {
-        self.armed = false;
-        let mut aimd = self
-            .slot
-            .aimd
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        aimd.on_network_error();
-        let circuit_open = aimd.is_circuit_open();
-        drop(aimd);
-        if circuit_open {
-            self.slot_notify.notify_waiters();
-        } else {
-            self.slot_notify.notify_one();
-        }
-    }
-}
-
-impl Drop for SlotPermitGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let mut aimd = self
-                .slot
-                .aimd
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            aimd.release_cancelled();
-            drop(aimd);
-            self.slot_notify.notify_one();
-        }
-    }
-}
-
-const MAX_ACTIVE_HEDGES: usize = 16;
 const HEDGE_DELAY_MULTIPLIER: f64 = 2.2;
 const HEDGE_DELAY_MIN_MS: f64 = 250.0;
 const HEDGE_DELAY_MAX_MS: f64 = 1500.0;
@@ -264,34 +21,6 @@ const COLD_START_GOODPUT_BPS: f64 = 64.0 * 1024.0;
 const COLD_START_RTT_MS: f64 = 100.0;
 /// 5% low-frequency recovery probing: every 20th multi-candidate routing pick probes a lower-scored healthy slot.
 const RECOVERY_PROBE_INTERVAL: u64 = 20;
-const BBR_WARM_START_MAX_AGE_SECS: i64 = 3600;
-const BBR_PERSIST_MIN_REQUESTS: u64 = 16;
-
-struct ActiveHedgeGuard {
-    active_hedges: Arc<AtomicUsize>,
-}
-
-impl Drop for ActiveHedgeGuard {
-    fn drop(&mut self) {
-        self.active_hedges.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-fn try_acquire_hedge_permit(active_hedges: &Arc<AtomicUsize>) -> Option<ActiveHedgeGuard> {
-    let mut cur = active_hedges.load(Ordering::Acquire);
-    while cur < MAX_ACTIVE_HEDGES {
-        match active_hedges.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => {
-                return Some(ActiveHedgeGuard {
-                    active_hedges: Arc::clone(active_hedges),
-                });
-            }
-            Err(actual) => cur = actual,
-        }
-    }
-    None
-}
 
 enum SlotAttemptOutcome {
     Done(FetchOutcome),
@@ -299,210 +28,7 @@ enum SlotAttemptOutcome {
     FatalError(GehiError),
 }
 
-/// Multi-egress HTTP/2 transport pool with per-egress BBR-inspired AIMD congestion control,
-/// automatic failover, strict Google Keyhole URL allowlisting, and soft-block detection.
-pub struct EgressPool {
-    slots: Vec<Arc<EgressSlot>>,
-    slot_notify: Arc<Notify>,
-    active_hedges: Arc<AtomicUsize>,
-    pick_counter: AtomicU64,
-    max_retries: usize,
-    allow_custom_hosts: bool,
-}
-
 impl EgressPool {
-    /// Creates a production `EgressPool` enforcing the strict Google Keyhole URL allowlist.
-    pub fn new(egresses: Vec<EgressConfig>, timeout: Duration, max_retries: usize) -> Result<Self> {
-        Self::build(egresses, timeout, max_retries, false, false, None)
-    }
-
-    /// Creates an `EgressPool` with custom options (used for local mock HTTP server tests).
-    pub fn with_options(
-        egresses: Vec<EgressConfig>,
-        timeout: Duration,
-        max_retries: usize,
-        allow_custom_hosts: bool,
-        disable_system_proxy: bool,
-        aimd_overrides: Option<AimdConfig>,
-    ) -> Result<Self> {
-        Self::build(
-            egresses,
-            timeout,
-            max_retries,
-            allow_custom_hosts,
-            disable_system_proxy,
-            aimd_overrides,
-        )
-    }
-
-    fn build(
-        egresses: Vec<EgressConfig>,
-        timeout: Duration,
-        max_retries: usize,
-        allow_custom_hosts: bool,
-        disable_system_proxy: bool,
-        aimd_overrides: Option<AimdConfig>,
-    ) -> Result<Self> {
-        if egresses.is_empty() {
-            return Err(GehiError::invalid_input(
-                "EgressPool requires at least one EgressConfig",
-            ));
-        }
-
-        let mut slots = Vec::with_capacity(egresses.len());
-        for cfg in egresses {
-            slots.push(Arc::new(EgressSlot::new(
-                cfg,
-                timeout,
-                disable_system_proxy,
-                aimd_overrides.clone(),
-            )?));
-        }
-
-        Ok(Self {
-            slots,
-            slot_notify: Arc::new(Notify::new()),
-            active_hedges: Arc::new(AtomicUsize::new(0)),
-            pick_counter: AtomicU64::new(0),
-            max_retries,
-            allow_custom_hosts,
-        })
-    }
-
-    /// Number of configured egress slots.
-    pub fn egress_count(&self) -> usize {
-        self.slots.len()
-    }
-
-    /// Sum of effective `max_concurrency` across all configured egress slots.
-    pub fn total_max_concurrency(&self) -> usize {
-        self.slots
-            .iter()
-            .map(|slot| {
-                let min_c = slot.config.min_concurrency.max(1);
-                slot.config.max_concurrency.max(min_c)
-            })
-            .sum()
-    }
-
-    /// Returns a snapshot of AIMD and traffic metrics for every egress slot.
-    pub fn metrics(&self) -> Vec<EgressMetrics> {
-        let now = Instant::now();
-        self.slots
-            .iter()
-            .map(|slot| {
-                let aimd = slot
-                    .aimd
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                aimd.snapshot_at(now)
-            })
-            .collect()
-    }
-
-    /// Loads persisted BBR warm-start states (< 1h old) from `cache` (`meta.sqlite`) for all
-    /// configured egress slots and seeds each matching slot's concurrency window to `0.6 * steady_window`.
-    pub fn warm_start_from_cache(&self, cache: &CacheManager) {
-        for slot in &self.slots {
-            let proxy_key = egress_proxy_key(slot.config.proxy_url.as_deref());
-            if let Some(state) = cache.load_bbr_state(&proxy_key, BBR_WARM_START_MAX_AGE_SECS) {
-                let mut aimd = slot
-                    .aimd
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                aimd.apply_warm_start(state.steady_window, state.min_rtt_ms);
-                debug!(
-                    egress = %slot.config.name,
-                    seeded_window = aimd.window(),
-                    saved_steady_window = state.steady_window,
-                    min_rtt_ms = state.min_rtt_ms,
-                    "applied BBR cross-session warm-start from meta.sqlite"
-                );
-            }
-        }
-    }
-
-    /// Persists BBR steady-state window and minimum RTT to `cache` (`meta.sqlite`) for every
-    /// egress slot that has completed at least 16 requests with a valid `min_rtt_ms`.
-    pub fn persist_bbr_state(&self, cache: &CacheManager) {
-        let updated_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-
-        for slot in &self.slots {
-            let (total_requests, steady_window, min_rtt_ms) = {
-                let aimd = slot
-                    .aimd
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                (aimd.total_requests(), aimd.window(), aimd.rtt_min_ms())
-            };
-
-            if total_requests < BBR_PERSIST_MIN_REQUESTS
-                || !min_rtt_ms.is_finite()
-                || min_rtt_ms <= 0.0
-            {
-                continue;
-            }
-
-            let state = BbrWarmState {
-                proxy_key: egress_proxy_key(slot.config.proxy_url.as_deref()),
-                steady_window,
-                min_rtt_ms,
-                updated_at,
-            };
-            if let Err(err) = cache.save_bbr_state(&state) {
-                warn!(
-                    egress = %slot.config.name,
-                    error = %err,
-                    "failed to persist BBR warm-start state to meta.sqlite"
-                );
-            }
-        }
-    }
-
-    /// Non-blocking variant of [`Self::persist_bbr_state`] that enqueues BBR state onto the
-    /// single-writer SQLite WAL actor without blocking Tokio worker threads. Callers should follow
-    /// with `cache.flush().await` to guarantee durability.
-    pub fn enqueue_bbr_state(&self, cache: &CacheManager) {
-        let updated_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-
-        for slot in &self.slots {
-            let (total_requests, steady_window, min_rtt_ms) = {
-                let aimd = slot
-                    .aimd
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                (aimd.total_requests(), aimd.window(), aimd.rtt_min_ms())
-            };
-
-            if total_requests < BBR_PERSIST_MIN_REQUESTS
-                || !min_rtt_ms.is_finite()
-                || min_rtt_ms <= 0.0
-            {
-                continue;
-            }
-
-            let state = BbrWarmState {
-                proxy_key: egress_proxy_key(slot.config.proxy_url.as_deref()),
-                steady_window,
-                min_rtt_ms,
-                updated_at,
-            };
-            if let Err(err) = cache.enqueue_bbr_state(&state) {
-                warn!(
-                    egress = %slot.config.name,
-                    error = %err,
-                    "failed to enqueue BBR warm-start state to meta.sqlite"
-                );
-            }
-        }
-    }
-
     /// Returns the lowest `rtt_ewma_ms` among healthy egress slots (ignoring slots with 0 samples,
     /// active cooldown, or open circuit breaker).
     pub fn fastest_healthy_rtt_ms(&self) -> Option<f64> {
@@ -566,81 +92,6 @@ impl EgressPool {
         let delay_ms = (fastest_rtt * HEDGE_DELAY_MULTIPLIER)
             .clamp(HEDGE_DELAY_MIN_MS, HEDGE_DELAY_MAX_MS) as u64;
         Some(Duration::from_millis(delay_ms))
-    }
-
-    /// Fires non-blocking background lightweight `HEAD` requests on idle clients to pre-warm
-    /// DNS, TCP, TLS, and HTTP/2 connections without blocking callers or perturbing AIMD metrics.
-    pub fn spawn_prewarm(&self, urls: Vec<String>) {
-        if urls.is_empty() {
-            return;
-        }
-        let valid_urls: Vec<String> = if self.allow_custom_hosts {
-            urls
-        } else {
-            urls.into_iter()
-                .filter(|u| validate_google_url(u).is_ok() || validate_wayback_url(u).is_ok())
-                .collect()
-        };
-        if valid_urls.is_empty() {
-            return;
-        }
-
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return;
-        };
-
-        let slots = self.slots.clone();
-        handle.spawn(async move {
-            let now = Instant::now();
-            for slot in slots {
-                let is_idle_and_healthy = {
-                    let aimd = slot
-                        .aimd
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    aimd.inflight() == 0
-                        && !aimd.is_circuit_open_at(now)
-                        && !aimd.is_in_cooldown_at(now)
-                };
-                if !is_idle_and_healthy {
-                    continue;
-                }
-
-                for (client_idx, client_lock) in slot.clients.iter().enumerate() {
-                    let client = client_lock
-                        .read()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .clone();
-                    let url = valid_urls[client_idx % valid_urls.len()].clone();
-                    let egress_name = slot.config.name.clone();
-                    tokio::spawn(async move {
-                        let res = client
-                            .head(&url)
-                            .timeout(Duration::from_secs(5))
-                            .send()
-                            .await;
-                        match res {
-                            Ok(resp) => {
-                                debug!(
-                                    egress = %egress_name,
-                                    client_idx,
-                                    status = resp.status().as_u16(),
-                                    "pre-warmed egress client connection"
-                                );
-                            }
-                            Err(err) => {
-                                debug!(
-                                    egress = %egress_name,
-                                    client_idx,
-                                    error = %err,
-                                    "pre-warm request failed (ignored)"
-                                );
-                            }
-                        }
-                    });
-                }
-            }
-        });
     }
 
     /// Fetches `url` through the healthiest available egress slot with automatic failover
@@ -824,10 +275,15 @@ impl EgressPool {
         let resp = match send_res {
             Ok(r) => r,
             Err(err) => {
-                if should_rebuild_client(&err) {
+                if should_rebuild_client(&err) && !err.is_timeout() {
                     slot.rebuild_client(client_idx, client_gen);
+                    guard.finish_idle_reset();
+                } else {
+                    if should_rebuild_client(&err) {
+                        slot.rebuild_client(client_idx, client_gen);
+                    }
+                    guard.finish_network_error();
                 }
-                guard.finish_network_error();
                 let safe_err =
                     sanitize_error_text(&err.to_string(), slot.config.proxy_url.as_deref());
                 let msg = format!(
@@ -923,10 +379,15 @@ impl EgressPool {
         let body = match resp.bytes().await {
             Ok(b) => b,
             Err(err) => {
-                if should_rebuild_client(&err) {
+                if should_rebuild_client(&err) && !err.is_timeout() {
                     slot.rebuild_client(client_idx, client_gen);
+                    guard.finish_idle_reset();
+                } else {
+                    if should_rebuild_client(&err) {
+                        slot.rebuild_client(client_idx, client_gen);
+                    }
+                    guard.finish_network_error();
                 }
-                guard.finish_network_error();
                 let safe_err =
                     sanitize_error_text(&err.to_string(), slot.config.proxy_url.as_deref());
                 let msg = format!(

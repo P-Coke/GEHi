@@ -1,7 +1,5 @@
 use crate::commands::CommandExecution;
-use crate::commands::args::{
-    CacheArgs, CacheSubcommand, CliCacheClearScope, CliCacheMode, GlobalArgs,
-};
+use crate::commands::args::{CacheArgs, CacheSubcommand, CliCacheClearScope, GlobalArgs};
 use crate::commands::helpers::{build_engine_config, fail_early};
 use crate::output::{CacheClearOutput, CommandOutput};
 use gehi_core::{CacheClearScope, CacheConfig, CacheMode, GehiEngine, GehiError};
@@ -16,27 +14,27 @@ pub async fn exec_cache(
         .clone()
         .unwrap_or_else(|| CacheConfig::default().dir);
     let tiles_sqlite_exists = cache_dir.join("tiles.sqlite").exists();
-    let configured_mode: CacheMode = global.cache.into();
+    let configured_mode = global.effective_cache_mode(CacheMode::MetaOnly);
 
     // Inspect/prune/clear existing tiles.sqlite if it ALREADY exists on disk,
     // while NEVER creating tiles.sqlite when absent in default MetaOnly mode!
     let mode_override = match &args.action {
         CacheSubcommand::Stats => {
-            if global.cache != CliCacheMode::Off && tiles_sqlite_exists {
+            if configured_mode != CacheMode::Off && tiles_sqlite_exists {
                 Some(CacheMode::Full)
             } else {
                 None
             }
         }
         CacheSubcommand::Prune(_) => {
-            if global.cache != CliCacheMode::Off && tiles_sqlite_exists {
+            if configured_mode != CacheMode::Off && tiles_sqlite_exists {
                 Some(CacheMode::Full)
             } else {
                 None
             }
         }
         CacheSubcommand::Clear(c) => {
-            if global.cache != CliCacheMode::Off
+            if configured_mode != CacheMode::Off
                 && matches!(c.scope, CliCacheClearScope::All | CliCacheClearScope::Tiles)
                 && tiles_sqlite_exists
             {

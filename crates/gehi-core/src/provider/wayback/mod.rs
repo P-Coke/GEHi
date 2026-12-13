@@ -89,6 +89,16 @@ impl GeoCrs {
     }
 }
 
+/// Release/date query specification shared across Wayback interactive tile, plan, identify,
+/// patch, and QA inspection methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WaybackTileQuery {
+    pub release_num: Option<u32>,
+    pub target_date: Option<PackedDate>,
+    pub match_policy: DateMatchPolicy,
+    pub max_date_diff_days: Option<u32>,
+}
+
 /// Metadata for a single Esri World Imagery Wayback release.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WaybackRelease {
@@ -126,6 +136,22 @@ pub struct WaybackTile {
 }
 
 impl WaybackTile {
+    pub fn new(z: u8, x: u32, y: u32) -> Result<Self> {
+        if z > WAYBACK_MAX_ZOOM {
+            return Err(GehiError::invalid_input(format!(
+                "Wayback zoom level {z} exceeds WAYBACK_MAX_ZOOM ({WAYBACK_MAX_ZOOM})"
+            )));
+        }
+        let limit = 1u64 << z;
+        if u64::from(x) >= limit || u64::from(y) >= limit {
+            return Err(GehiError::invalid_input(format!(
+                "Wayback tile ({z}/{x}/{y}) out of bounds (0..{})",
+                limit - 1
+            )));
+        }
+        Ok(Self { z, x, y })
+    }
+
     pub fn from_lon_lat(lon: f64, lat: f64, z: u8) -> Result<Self> {
         lon_lat_to_xyz(lon, lat, z)
     }

@@ -34,6 +34,10 @@ pub struct EngineConfig {
     pub disable_system_proxy: bool,
     /// Optional AIMD controller overrides (primarily for tuning/testing).
     pub aimd_overrides: Option<AimdConfig>,
+    /// Optional in-memory decoded 256×256 RGB tile cache budget in MiB (`0` disables it;
+    /// recommended `64..=128` MiB for interactive tile serving so adjacent XYZ rows share decoded pixels).
+    #[serde(default)]
+    pub l1_decoded_tile_mb: u64,
 }
 
 const fn default_max_raster_bytes() -> u64 {
@@ -54,6 +58,7 @@ impl Default for EngineConfig {
             base_url_override: None,
             disable_system_proxy: false,
             aimd_overrides: None,
+            l1_decoded_tile_mb: 0,
         }
     }
 }
@@ -295,6 +300,27 @@ impl ImagerySource {
             Self::EsriWayback => "esri_wayback",
             Self::All => "all",
         }
+    }
+
+    /// Parses canonical source strings (`google`, `ge`, `google_earth`, `wayback`, `esri`,
+    /// `esri_wayback`, `all`, `both`) strictly rejecting unknown values.
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "google" | "ge" | "google_earth" => Ok(Self::GoogleEarth),
+            "wayback" | "esri" | "esri_wayback" => Ok(Self::EsriWayback),
+            "all" | "both" => Ok(Self::All),
+            other => Err(GehiError::invalid_input(format!(
+                "Unknown imagery source '{other}'; expected one of: google, wayback, all"
+            ))),
+        }
+    }
+}
+
+impl std::str::FromStr for ImagerySource {
+    type Err = GehiError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        Self::parse_str(s)
     }
 }
 

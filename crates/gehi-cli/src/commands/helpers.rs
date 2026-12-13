@@ -31,30 +31,32 @@ pub fn build_engine_config(
     cache_mode_override: Option<CacheMode>,
     max_raster_mb: Option<u64>,
 ) -> Result<EngineConfig> {
-    if global.connections == 0 {
+    let connections = global.effective_connections(8);
+    if connections == 0 {
         return Err(GehiError::invalid_input("--connections must be >= 1"));
     }
-    if global.connections > 16 {
+    if connections > 16 {
         warnings.push(format!(
             "--connections {} exceeds engine max 16; clamping to 16",
-            global.connections
+            connections
         ));
     }
     if global.timeout_secs == 0 {
         return Err(GehiError::invalid_input("--timeout-secs must be >= 1"));
     }
-    if !global.max_cache_gb.is_finite() || global.max_cache_gb <= 0.0 {
+    let max_cache_gb = global.effective_max_cache_gb(10.0);
+    if !max_cache_gb.is_finite() || max_cache_gb <= 0.0 {
         return Err(GehiError::invalid_input(format!(
-            "--max-cache-gb must be a positive finite number, got {}",
-            global.max_cache_gb
+            "--max-cache-gb must be a positive finite number, got {max_cache_gb}"
         )));
     }
 
     let default_cache = CacheConfig::default();
     let cache_cfg = CacheConfig {
-        mode: cache_mode_override.unwrap_or_else(|| global.cache.into()),
+        mode: cache_mode_override
+            .unwrap_or_else(|| global.effective_cache_mode(CacheMode::MetaOnly)),
         dir: global.cache_dir.clone().unwrap_or(default_cache.dir),
-        max_tile_cache_bytes: (global.max_cache_gb * 1024.0 * 1024.0 * 1024.0).round() as u64,
+        max_tile_cache_bytes: (max_cache_gb * 1024.0 * 1024.0 * 1024.0).round() as u64,
         ..default_cache
     };
     let mut cfg = EngineConfig {
@@ -86,7 +88,7 @@ pub fn build_engine_config(
     }
 
     let mut base_egress = EgressConfig {
-        connections: global.connections.clamp(1, 16),
+        connections: connections.clamp(1, 16),
         ..EgressConfig::default()
     };
     if let Some(min_c) = global.min_concurrency {
@@ -378,20 +380,7 @@ pub fn resolve_compression(c: CliCompression, jpeg_quality: u8) -> Result<(Compr
 }
 
 pub fn parse_compression_str(s: &str, jpeg_quality: u8) -> Result<(Compression, bool)> {
-    let cli_comp = match s.trim().to_ascii_lowercase().as_str() {
-        "deflate" => CliCompression::Deflate,
-        "zstd" => CliCompression::Zstd,
-        "lzw" => CliCompression::Lzw,
-        "jpeg" | "jpg" => CliCompression::Jpeg,
-        "jpeg-passthrough" | "jpeg_passthrough" => CliCompression::JpegPassthrough,
-        "none" => CliCompression::None,
-        other => {
-            return Err(GehiError::invalid_input(format!(
-                "Unknown compression '{other}'; expected one of: deflate, zstd, lzw, jpeg, jpeg-passthrough, none"
-            )));
-        }
-    };
-    resolve_compression(cli_comp, jpeg_quality)
+    Compression::parse_with_passthrough(s, jpeg_quality)
 }
 
 pub fn enforce_local_tile_budget(aoi: &Aoi, zoom: u8, max_tiles: usize) -> Result<()> {

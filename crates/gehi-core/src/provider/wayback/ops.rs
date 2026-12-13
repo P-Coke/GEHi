@@ -1,14 +1,20 @@
 use super::grid::{WebMercatorGridSpec, compute_wayback_recommended_zoom};
 use super::{
-    GeoCrs, WaybackClient, WaybackPlanReport, WaybackRasterBuffer, WaybackRelease, WaybackTile,
-    aoi_to_xyz_tiles, select_wayback_release,
+    GeoCrs, WAYBACK_MAX_ZOOM, WEB_MERCATOR_HALF_WORLD, WEB_MERCATOR_MAX_LAT,
+    WEB_MERCATOR_WORLD_SPAN, WaybackClient, WaybackPlanReport, WaybackRasterBuffer, WaybackRelease,
+    WaybackTile, WaybackTileQuery, aoi_to_xyz_tiles, lon_lat_to_epsg3857, select_wayback_release,
 };
-use crate::engine::{DateMatchPolicy, DumpReport};
+use crate::engine::interactive::encode_rendered_pixels;
+use crate::engine::resolve::signed_days_diff;
+use crate::engine::{
+    DateMatchPolicy, DumpReport, EncodedXyzTile, TileIdentifyReport, ViewportQaGrid,
+    XyzOutputFormat,
+};
 use crate::error::{GehiError, Result};
 use crate::fs_util::{validate_relative_template, write_json_atomic};
-use crate::raster::{TILE_SIZE, validate_and_decode_jpeg};
+use crate::raster::{RenderedXyzPixels, TILE_SIZE, validate_and_decode_jpeg};
 use crate::tile::{Aoi, PackedDate};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
@@ -28,16 +34,43 @@ impl WaybackClient {
         max_date_diff_days: Option<u32>,
         max_tiles: Option<usize>,
     ) -> Result<WaybackPlanReport> {
-        let releases = self.fetch_releases(false).await?;
-        let release =
-            select_wayback_release(&releases, target_date, match_policy, max_date_diff_days)?;
+        self.plan_download_with_query(
+            aoi,
+            z,
+            &WaybackTileQuery {
+                release_num: None,
+                target_date,
+                match_policy,
+                max_date_diff_days,
+            },
+            max_tiles,
+        )
+        .await
+    }
+
+    /// Zero-tile-HTTP dry-run plan supporting either explicit `release_num` (`r<num>`) or date match.
+    pub async fn plan_download_with_query(
+        &self,
+        aoi: &Aoi,
+        z: u8,
+        query: &WaybackTileQuery,
+        max_tiles: Option<usize>,
+    ) -> Result<WaybackPlanReport> {
+        let release = self
+            .resolve_release_spec(
+                query.release_num,
+                query.target_date,
+                query.match_policy,
+                query.max_date_diff_days,
+            )
+            .await?;
         let xyz_tiles = aoi_to_xyz_tiles(aoi, z)?;
         let grid = WebMercatorGridSpec::from_bbox(&aoi.bounds(), z)?;
         let total_tiles = xyz_tiles.len();
 
         let mut cached_tiles = 0usize;
         for &tile in &xyz_tiles {
-            if self.is_tile_cached(release, tile).await {
+            if self.is_tile_cached(&release, tile).await {
                 cached_tiles += 1;
             }
         }
@@ -55,8 +88,8 @@ impl WaybackClient {
             release_num: release.release_num,
             release_date: release.release_date.to_iso(),
             item_title: release.item_title.clone(),
-            target_date: target_date.map(PackedDate::to_iso),
-            match_policy,
+            target_date: query.target_date.map(PackedDate::to_iso),
+            match_policy: query.match_policy,
             total_tiles,
             cached_tiles,
             network_tiles,
@@ -322,5 +355,618 @@ impl WaybackClient {
             manifest_path,
             elapsed_ms: started.elapsed().as_millis() as u64,
         })
+    }
+
+    /// Resolves a Wayback release either by explicit `release_num` or by `(target_date, match_policy)`.
+    pub async fn resolve_release_spec(
+        &self,
+        release_num: Option<u32>,
+        target_date: Option<PackedDate>,
+        match_policy: DateMatchPolicy,
+        max_date_diff_days: Option<u32>,
+    ) -> Result<WaybackRelease> {
+        let releases = self.fetch_releases(false).await?;
+        if let Some(num) = release_num {
+            return releases
+                .into_iter()
+                .find(|r| r.release_num == num)
+                .ok_or_else(|| {
+                    GehiError::no_data(format!("Esri Wayback release #{num} not found in catalog"))
+                });
+        }
+        Ok(
+            select_wayback_release(&releases, target_date, match_policy, max_date_diff_days)?
+                .clone(),
+        )
+    }
+
+    /// Zero-decode, zero-reencode raw JPEG passthrough for a 256×256 Esri Wayback Web Mercator
+    /// (`EPSG:3857`) XYZ tile `(z, x, y)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_xyz_tile_for_query(
+        &self,
+        release_num: Option<u32>,
+        target_date: Option<PackedDate>,
+        match_policy: DateMatchPolicy,
+        max_date_diff_days: Option<u32>,
+        z: u8,
+        x: u32,
+        y: u32,
+    ) -> Result<EncodedXyzTile> {
+        self.fetch_xyz_tile_sized(
+            release_num,
+            target_date,
+            match_policy,
+            max_date_diff_days,
+            z,
+            x,
+            y,
+            256,
+            XyzOutputFormat::Jpeg,
+            88,
+        )
+        .await
+    }
+
+    /// Fetches a `256×256` (zero-decode raw JPEG passthrough) or `512×512` (2×2 child quad stitched
+    /// at `z + 1` and encoded with TurboJPEG SIMD) Esri Wayback XYZ tile.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_xyz_tile_sized(
+        &self,
+        release_num: Option<u32>,
+        target_date: Option<PackedDate>,
+        match_policy: DateMatchPolicy,
+        max_date_diff_days: Option<u32>,
+        z: u8,
+        x: u32,
+        y: u32,
+        tile_size: u32,
+        output_format: XyzOutputFormat,
+        jpeg_quality: u8,
+    ) -> Result<EncodedXyzTile> {
+        if tile_size != 256 && tile_size != 512 {
+            return Err(GehiError::invalid_input(format!(
+                "Unsupported Wayback tile_size {tile_size}; expected 256 or 512"
+            )));
+        }
+        let release = self
+            .resolve_release_spec(release_num, target_date, match_policy, max_date_diff_days)
+            .await?;
+        let base_tile = WaybackTile::new(z, x, y)?;
+
+        if tile_size == 256 {
+            let jpeg = self.fetch_tile_jpeg(&release, base_tile).await?;
+            let (bytes, content_type) = match output_format {
+                XyzOutputFormat::Auto | XyzOutputFormat::Jpeg => (jpeg, "image/jpeg"),
+                XyzOutputFormat::Png => {
+                    let png_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                        let decoded = validate_and_decode_jpeg(&jpeg)?;
+                        let pixels = RenderedXyzPixels {
+                            width: TILE_SIZE as u32,
+                            height: TILE_SIZE as u32,
+                            rgb: decoded.data,
+                            alpha: None,
+                        };
+                        let (out, _, _) =
+                            encode_rendered_pixels(&pixels, XyzOutputFormat::Png, 88)?;
+                        Ok(out)
+                    })
+                    .await
+                    .map_err(|e| {
+                        GehiError::io(format!("Wayback 256px PNG transcode failed: {e}"))
+                    })??;
+                    (png_bytes, "image/png")
+                }
+            };
+            return Ok(EncodedXyzTile {
+                z,
+                x,
+                y,
+                width: TILE_SIZE as u32,
+                height: TILE_SIZE as u32,
+                bytes,
+                content_type,
+                has_transparency: false,
+                source_tiles: 1,
+                actual_dates: vec![release.release_date.to_iso()],
+                min_got_level: Some(z),
+                max_got_level: Some(z),
+                used_default_layer: false,
+            });
+        }
+
+        let quality = jpeg_quality.clamp(40, 100);
+        if z < WAYBACK_MAX_ZOOM {
+            let child_z = z + 1;
+            let cx0 = x.saturating_mul(2);
+            let cy0 = y.saturating_mul(2);
+            let children = vec![
+                WaybackTile::new(child_z, cx0, cy0)?,
+                WaybackTile::new(child_z, cx0 + 1, cy0)?,
+                WaybackTile::new(child_z, cx0, cy0 + 1)?,
+                WaybackTile::new(child_z, cx0 + 1, cy0 + 1)?,
+            ];
+            let fetched = self
+                .fetch_tiles_concurrent(&release, &children, true)
+                .await?;
+            if fetched.is_empty() {
+                return Err(GehiError::no_data(format!(
+                    "No Wayback child tiles found for 512px tile ({z}/{x}/{y}) in release {}",
+                    release.release_num
+                )));
+            }
+            let source_tiles = fetched.len();
+            let (bytes, content_type, has_transparency) =
+                tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str, bool)> {
+                    let out_dim = 512usize;
+                    let mut rgb = vec![0u8; out_dim * out_dim * 3];
+                    let mut alpha = if fetched.len() < 4 {
+                        Some(vec![0u8; out_dim * out_dim])
+                    } else {
+                        None
+                    };
+
+                    for (child, jpeg) in fetched {
+                        let decoded = validate_and_decode_jpeg(&jpeg)?;
+                        let dx = (child.x - cx0) as usize * TILE_SIZE;
+                        let dy = (child.y - cy0) as usize * TILE_SIZE;
+                        let src = decoded.as_slice();
+                        for row in 0..TILE_SIZE {
+                            let src_off = row * TILE_SIZE * 3;
+                            let dst_off = ((dy + row) * out_dim + dx) * 3;
+                            rgb[dst_off..dst_off + TILE_SIZE * 3]
+                                .copy_from_slice(&src[src_off..src_off + TILE_SIZE * 3]);
+                            if let Some(ref mut mask) = alpha {
+                                let m_off = (dy + row) * out_dim + dx;
+                                mask[m_off..m_off + TILE_SIZE].fill(255);
+                            }
+                        }
+                    }
+
+                    let pixels = RenderedXyzPixels {
+                        width: 512,
+                        height: 512,
+                        rgb,
+                        alpha,
+                    };
+                    encode_rendered_pixels(&pixels, output_format, quality)
+                })
+                .await
+                .map_err(|e| GehiError::io(format!("Wayback 512px stitch failed: {e}")))??;
+
+            return Ok(EncodedXyzTile {
+                z,
+                x,
+                y,
+                width: 512,
+                height: 512,
+                bytes,
+                content_type,
+                has_transparency,
+                source_tiles,
+                actual_dates: vec![release.release_date.to_iso()],
+                min_got_level: Some(child_z),
+                max_got_level: Some(child_z),
+                used_default_layer: false,
+            });
+        }
+
+        // At max zoom (z == 23), upscale the native 256×256 tile cleanly to 512×512.
+        let jpeg = self.fetch_tile_jpeg(&release, base_tile).await?;
+        let (bytes, content_type, has_transparency) =
+            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str, bool)> {
+                let decoded = validate_and_decode_jpeg(&jpeg)?;
+                let src = decoded.as_slice();
+                let mut rgb = vec![0u8; 512 * 512 * 3];
+                for sy in 0..TILE_SIZE {
+                    for sx in 0..TILE_SIZE {
+                        let s_off = (sy * TILE_SIZE + sx) * 3;
+                        let r = src[s_off];
+                        let g = src[s_off + 1];
+                        let b = src[s_off + 2];
+                        for oy in 0..2 {
+                            let row_off = (sy * 2 + oy) * 512 * 3 + sx * 2 * 3;
+                            rgb[row_off] = r;
+                            rgb[row_off + 1] = g;
+                            rgb[row_off + 2] = b;
+                            rgb[row_off + 3] = r;
+                            rgb[row_off + 4] = g;
+                            rgb[row_off + 5] = b;
+                        }
+                    }
+                }
+                let pixels = RenderedXyzPixels {
+                    width: 512,
+                    height: 512,
+                    rgb,
+                    alpha: None,
+                };
+                encode_rendered_pixels(&pixels, output_format, quality)
+            })
+            .await
+            .map_err(|e| GehiError::io(format!("Wayback z23 512px upscale failed: {e}")))??;
+
+        Ok(EncodedXyzTile {
+            z,
+            x,
+            y,
+            width: 512,
+            height: 512,
+            bytes,
+            content_type,
+            has_transparency,
+            source_tiles: 1,
+            actual_dates: vec![release.release_date.to_iso()],
+            min_got_level: Some(z),
+            max_got_level: Some(z),
+            used_default_layer: false,
+        })
+    }
+
+    /// Identifies Wayback release metadata and local historical change dates at `(lon, lat, z)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn identify_point_tile(
+        &self,
+        lon: f64,
+        lat: f64,
+        z: u8,
+        release_num: Option<u32>,
+        target_date: Option<PackedDate>,
+        match_policy: DateMatchPolicy,
+        max_date_diff_days: Option<u32>,
+    ) -> Result<TileIdentifyReport> {
+        let effective_zoom = z.min(WAYBACK_MAX_ZOOM);
+        let tile = WaybackTile::from_lon_lat(lon, lat, effective_zoom)?;
+        let releases = self.fetch_releases(false).await?;
+        let release = if let Some(num) = release_num {
+            releases
+                .iter()
+                .find(|r| r.release_num == num)
+                .cloned()
+                .ok_or_else(|| {
+                    GehiError::no_data(format!("Esri Wayback release #{num} not found in catalog"))
+                })?
+        } else {
+            select_wayback_release(&releases, target_date, match_policy, max_date_diff_days)?
+                .clone()
+        };
+
+        let local_changes = self
+            .query_local_changes_for_tile(&releases, tile)
+            .await
+            .unwrap_or_default();
+        let mut available_dates = BTreeSet::new();
+        for rel in &local_changes {
+            available_dates.insert(rel.release_date.to_iso());
+        }
+        available_dates.insert(release.release_date.to_iso());
+
+        let date_diff_days = target_date.map(|td| signed_days_diff(release.release_date, td));
+        let tile_id = format!("{}/{}/{}", tile.z, tile.x, tile.y);
+
+        Ok(TileIdentifyReport {
+            source: "wayback".to_owned(),
+            lon,
+            lat,
+            requested_zoom: z,
+            effective_zoom,
+            target_date: target_date.map(PackedDate::to_iso),
+            match_policy,
+            found: true,
+            target_tile_id: tile_id.clone(),
+            got_tile_id: Some(tile_id),
+            got_level: Some(effective_zoom),
+            is_fallback_zoom: effective_zoom < z,
+            fallback_depth: z.saturating_sub(effective_zoom),
+            is_default_layer: false,
+            actual_date: Some(release.release_date.to_iso()),
+            date_diff_days,
+            epoch: None,
+            provider_id: None,
+            copyright: Some(format!(
+                "Esri World Imagery Wayback ({})",
+                release.item_title
+            )),
+            release_num: Some(release.release_num),
+            item_title: Some(release.item_title),
+            tile_bounds: tile.wgs84_bounds(),
+            available_dates: available_dates.into_iter().collect(),
+            qp_requests_http: 0,
+            qp_cache_hits: 0,
+        })
+    }
+
+    /// Renders a centered `size × size` Web Mercator patch around `(lon, lat)` at zoom `z`
+    /// from native `EPSG:3857` Wayback tiles (1:1 pixel copy, zero reprojection).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn render_point_patch(
+        &self,
+        lon: f64,
+        lat: f64,
+        z: u8,
+        size: u32,
+        release_num: Option<u32>,
+        target_date: Option<PackedDate>,
+        match_policy: DateMatchPolicy,
+        max_date_diff_days: Option<u32>,
+        output_format: XyzOutputFormat,
+        jpeg_quality: u8,
+    ) -> Result<EncodedXyzTile> {
+        if size == 0 || size > 1024 {
+            return Err(GehiError::invalid_input(format!(
+                "Patch size {size} out of supported range 1..=1024"
+            )));
+        }
+        let effective_zoom = z.min(WAYBACK_MAX_ZOOM);
+        let release = self
+            .resolve_release_spec(release_num, target_date, match_policy, max_date_diff_days)
+            .await?;
+
+        let lat_c = lat.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT);
+        let (mx, my) = lon_lat_to_epsg3857(lon, lat_c);
+        let world_px = (1u64 << effective_zoom) as f64 * TILE_SIZE as f64;
+        let gx_center =
+            ((mx + WEB_MERCATOR_HALF_WORLD) / WEB_MERCATOR_WORLD_SPAN * world_px).round() as i64;
+        let gy_center =
+            ((WEB_MERCATOR_HALF_WORLD - my) / WEB_MERCATOR_WORLD_SPAN * world_px).round() as i64;
+
+        let half = i64::from(size) / 2;
+        let max_px = world_px as i64;
+        let px0 = (gx_center - half).clamp(0, max_px.saturating_sub(1));
+        let py0 = (gy_center - half).clamp(0, max_px.saturating_sub(1));
+        let px1 = (px0 + i64::from(size)).min(max_px);
+        let py1 = (py0 + i64::from(size)).min(max_px);
+
+        let limit = (1u64 << effective_zoom) as u32;
+        let tx0 = (px0 / TILE_SIZE as i64).clamp(0, i64::from(limit - 1)) as u32;
+        let tx1 = ((px1 - 1).max(px0) / TILE_SIZE as i64).clamp(0, i64::from(limit - 1)) as u32;
+        let ty0 = (py0 / TILE_SIZE as i64).clamp(0, i64::from(limit - 1)) as u32;
+        let ty1 = ((py1 - 1).max(py0) / TILE_SIZE as i64).clamp(0, i64::from(limit - 1)) as u32;
+
+        let mut needed = Vec::new();
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                needed.push(WaybackTile::new(effective_zoom, tx, ty)?);
+            }
+        }
+        let fetched = self.fetch_tiles_concurrent(&release, &needed, true).await?;
+        let source_tiles = fetched.len();
+        let quality = jpeg_quality.clamp(40, 100);
+
+        let (bytes, content_type, has_transparency) =
+            tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str, bool)> {
+                let s = size as usize;
+                let mut rgb = vec![0u8; s * s * 3];
+                let mut alpha = vec![0u8; s * s];
+
+                for (tile, jpeg) in fetched {
+                    let decoded = validate_and_decode_jpeg(&jpeg)?;
+                    let tile_gx0 = i64::from(tile.x) * TILE_SIZE as i64;
+                    let tile_gy0 = i64::from(tile.y) * TILE_SIZE as i64;
+
+                    let ov_x0 = tile_gx0.max(px0);
+                    let ov_x1 = (tile_gx0 + TILE_SIZE as i64).min(px0 + i64::from(size));
+                    let ov_y0 = tile_gy0.max(py0);
+                    let ov_y1 = (tile_gy0 + TILE_SIZE as i64).min(py0 + i64::from(size));
+                    if ov_x0 >= ov_x1 || ov_y0 >= ov_y1 {
+                        continue;
+                    }
+
+                    let copy_w = (ov_x1 - ov_x0) as usize;
+                    for gy in ov_y0..ov_y1 {
+                        let sy = (gy - tile_gy0) as usize;
+                        let dy = (gy - py0) as usize;
+                        let sx0 = (ov_x0 - tile_gx0) as usize;
+                        let dx0 = (ov_x0 - px0) as usize;
+
+                        let src_off = (sy * TILE_SIZE + sx0) * 3;
+                        let dst_off = (dy * s + dx0) * 3;
+                        rgb[dst_off..dst_off + copy_w * 3]
+                            .copy_from_slice(&decoded.as_slice()[src_off..src_off + copy_w * 3]);
+                        alpha[dy * s + dx0..dy * s + dx0 + copy_w].fill(255);
+                    }
+                }
+
+                let has_holes = alpha.contains(&0);
+                let pixels = RenderedXyzPixels {
+                    width: size,
+                    height: size,
+                    rgb,
+                    alpha: if has_holes { Some(alpha) } else { None },
+                };
+                encode_rendered_pixels(&pixels, output_format, quality)
+            })
+            .await
+            .map_err(|e| GehiError::io(format!("Wayback patch render failed: {e}")))??;
+
+        Ok(EncodedXyzTile {
+            z: effective_zoom,
+            x: 0,
+            y: 0,
+            width: size,
+            height: size,
+            bytes,
+            content_type,
+            has_transparency,
+            source_tiles,
+            actual_dates: vec![release.release_date.to_iso()],
+            min_got_level: Some(effective_zoom),
+            max_got_level: Some(effective_zoom),
+            used_default_layer: false,
+        })
+    }
+
+    /// Inspects per-tile metadata across a viewport AOI for Wayback QA overlay display.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn inspect_viewport_tiles(
+        &self,
+        aoi: &Aoi,
+        z: u8,
+        release_num: Option<u32>,
+        target_date: Option<PackedDate>,
+        match_policy: DateMatchPolicy,
+        max_date_diff_days: Option<u32>,
+        max_tiles: Option<usize>,
+    ) -> Result<ViewportQaGrid> {
+        let effective_zoom = z.min(WAYBACK_MAX_ZOOM);
+        let release = self
+            .resolve_release_spec(release_num, target_date, match_policy, max_date_diff_days)
+            .await?;
+        let tiles = aoi_to_xyz_tiles(aoi, effective_zoom)?;
+        let limit = max_tiles.unwrap_or(2048);
+        if tiles.len() > limit {
+            return Err(GehiError::budget_exceeded(format!(
+                "Wayback QA grid at zoom {effective_zoom} requires {} tiles, exceeding max_tiles ({limit})",
+                tiles.len()
+            )));
+        }
+
+        let date_iso = release.release_date.to_iso();
+        let diff_days = target_date.map(|td| signed_days_diff(release.release_date, td));
+        let is_fallback = effective_zoom < z;
+        let fallback_depth = z.saturating_sub(effective_zoom);
+        let copyright = format!("Esri World Imagery Wayback ({})", release.item_title);
+
+        let mut features = Vec::with_capacity(tiles.len());
+        for tile in &tiles {
+            let tb = tile.wgs84_bounds();
+            let path = format!("{}/{}/{}", tile.z, tile.x, tile.y);
+            features.push(serde_json::json!({
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [tb.west, tb.south],
+                        [tb.east, tb.south],
+                        [tb.east, tb.north],
+                        [tb.west, tb.north],
+                        [tb.west, tb.south]
+                    ]]
+                },
+                "properties": {
+                    "found": true,
+                    "tile_path": path,
+                    "got_tile_path": path,
+                    "target_level": z,
+                    "got_level": effective_zoom,
+                    "is_fallback": is_fallback,
+                    "fallback_depth": fallback_depth,
+                    "is_default_layer": false,
+                    "actual_date": date_iso,
+                    "date_diff_days": diff_days,
+                    "release_num": release.release_num,
+                    "item_title": release.item_title,
+                    "copyright": copyright
+                }
+            }));
+        }
+
+        let total_tiles = tiles.len();
+        Ok(ViewportQaGrid {
+            source: "wayback".to_owned(),
+            requested_zoom: z,
+            effective_zoom,
+            target_date: target_date.map(PackedDate::to_iso),
+            match_policy,
+            total_tiles,
+            resolved_tiles: total_tiles,
+            fallback_tiles: if is_fallback { total_tiles } else { 0 },
+            default_layer_tiles: 0,
+            missing_tiles: 0,
+            unique_dates: vec![date_iso],
+            geojson: serde_json::json!({
+                "type": "FeatureCollection",
+                "features": features
+            }),
+        })
+    }
+
+    /// Compact struct-based wrapper around [`Self::fetch_xyz_tile_sized`].
+    pub async fn fetch_xyz_tile_with_query(
+        &self,
+        query: &WaybackTileQuery,
+        tile: super::WaybackTile,
+        tile_size: u32,
+        output_format: XyzOutputFormat,
+        jpeg_quality: u8,
+    ) -> Result<EncodedXyzTile> {
+        self.fetch_xyz_tile_sized(
+            query.release_num,
+            query.target_date,
+            query.match_policy,
+            query.max_date_diff_days,
+            tile.z,
+            tile.x,
+            tile.y,
+            tile_size,
+            output_format,
+            jpeg_quality,
+        )
+        .await
+    }
+
+    /// Compact struct-based wrapper around [`Self::identify_point_tile`].
+    pub async fn identify_point_with_query(
+        &self,
+        lon: f64,
+        lat: f64,
+        z: u8,
+        query: &WaybackTileQuery,
+    ) -> Result<TileIdentifyReport> {
+        self.identify_point_tile(
+            lon,
+            lat,
+            z,
+            query.release_num,
+            query.target_date,
+            query.match_policy,
+            query.max_date_diff_days,
+        )
+        .await
+    }
+
+    /// Compact struct-based wrapper around [`Self::render_point_patch`].
+    pub async fn render_point_patch_with_query(
+        &self,
+        lon_lat: (f64, f64),
+        z: u8,
+        size: u32,
+        query: &WaybackTileQuery,
+        output_format: XyzOutputFormat,
+        jpeg_quality: u8,
+    ) -> Result<EncodedXyzTile> {
+        self.render_point_patch(
+            lon_lat.0,
+            lon_lat.1,
+            z,
+            size,
+            query.release_num,
+            query.target_date,
+            query.match_policy,
+            query.max_date_diff_days,
+            output_format,
+            jpeg_quality,
+        )
+        .await
+    }
+
+    /// Compact struct-based wrapper around [`Self::inspect_viewport_tiles`].
+    pub async fn inspect_viewport_with_query(
+        &self,
+        aoi: &Aoi,
+        z: u8,
+        query: &WaybackTileQuery,
+        max_tiles: Option<usize>,
+    ) -> Result<ViewportQaGrid> {
+        self.inspect_viewport_tiles(
+            aoi,
+            z,
+            query.release_num,
+            query.target_date,
+            query.match_policy,
+            query.max_date_diff_days,
+            max_tiles,
+        )
+        .await
     }
 }

@@ -23,11 +23,12 @@ pub use engine::{
     BatchGpkgTaskResult, BatchMbtilesTaskResult, BatchOptions, BatchTaskResult, CatalogEntry,
     CatalogFeatureSummary, CatalogOptions, CatalogReport, DateCoverage, DateMatchPolicy,
     DbRootInfo, DoctorReport, DownloadOptions, DownloadPlan, DownloadReport, DumpOptions,
-    DumpReport, EgressPoolConfig, EngineConfig, EngineMetrics, FeatureSelectionRule, FeatureSpec,
-    FetchedTile, GehiEngine, ImagerySource, JobLedger, JobLedgerEntry, PointQueryResult,
-    ProgressCallback, ProgressEvent, ProgressPhase, ProvenanceReport, RasterBuffer,
-    RenderedXyzTile, ResolveOptions, SelectionRule, TaskLedgerStatus, TilePlan, WindowPick,
-    ZoomPointInfo, compile_from_catalog_csv, compile_selection,
+    DumpReport, EgressPoolConfig, EncodedXyzTile, EngineConfig, EngineMetrics,
+    FeatureSelectionRule, FeatureSpec, FetchedTile, GehiEngine, ImagerySource, JobLedger,
+    JobLedgerEntry, PointQueryResult, ProgressCallback, ProgressEvent, ProgressPhase,
+    ProvenanceReport, RasterBuffer, RenderedXyzTile, ResolveOptions, SelectionRule,
+    TaskLedgerStatus, TileIdentifyReport, TilePlan, ViewportQaGrid, WindowPick, XyzOutputFormat,
+    XyzRenderOptions, ZoomPointInfo, compile_from_catalog_csv, compile_selection,
     compile_selection_with_preferred_source, select_date_candidates,
 };
 pub use error::{ErrorCode, GehiError, Result};

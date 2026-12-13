@@ -146,7 +146,7 @@ impl PacketFetcher {
                 did_http_loader.store(true, Ordering::Relaxed);
                 metrics.qp_requests_http.fetch_add(1, Ordering::Relaxed);
 
-                match egress.fetch_bytes(&url_loader, None, true).await? {
+                match egress.fetch_bytes_prefer_fast(&url_loader, None, true).await? {
                     FetchOutcome::NotFound => {
                         cache.mark_missing(&url_loader).await;
                         Err(GehiError::no_data(format!(

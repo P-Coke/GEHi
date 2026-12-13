@@ -472,6 +472,9 @@ fn decompress_tiff_block(
             Ok(out)
         }
         7 => decode_tiff_jpeg_block(raw, block_w, block_h, bands, jpeg_tables),
+        50000 => zstd::stream::decode_all(std::io::Cursor::new(raw)).map_err(|e| {
+            GehiError::invalid_input(format!("Failed to zstd-decompress TIFF block: {e}"))
+        }),
         other => Err(GehiError::invalid_input(format!(
             "Pure-Rust TIFF reader does not support compression code {other}; install gdal_translate for full COG support"
         ))),
