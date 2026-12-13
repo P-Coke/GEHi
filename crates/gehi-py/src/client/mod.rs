@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use gehi_core::provider::WaybackClient;
 use gehi_core::{
-    CacheConfig, CacheManager, EgressConfig, EgressPool, EgressPoolConfig, EngineConfig,
-    GehiEngine, GehiError as CoreGehiError,
+    CacheConfig, EgressConfig, EgressPoolConfig, EngineConfig, GehiEngine,
+    GehiError as CoreGehiError,
 };
 use numpy::PyArray3;
 use pyo3::prelude::*;
@@ -56,48 +56,34 @@ impl PyClient {
             }
         }
 
+        // Reuse GehiEngine's shared EgressPool (BBR/AIMD state & HTTP/2 connections) and
+        // CacheManager (single SQLite WAL writer thread + shared L1 caches).
         let engine = self.get_engine(py)?;
-        let cfg = engine.config().clone();
-        let wb_cfg_url = self.wayback_config_url.clone();
-        let wb_tilemap_url = self.wayback_tilemap_base_url.clone();
-        let rt = Arc::clone(&self.runtime);
+        let egress = engine.egress_pool();
+        let cache = engine.cache_manager();
+        let client = match (
+            self.wayback_config_url.clone(),
+            self.wayback_tilemap_base_url.clone(),
+        ) {
+            (Some(c_url), Some(t_url)) => {
+                WaybackClient::with_base_urls(egress, cache, c_url, t_url)
+            }
+            (Some(c_url), None) => WaybackClient::with_base_urls(
+                egress,
+                cache,
+                c_url,
+                gehi_core::provider::WAYBACK_TILEMAP_BASE_URL,
+            ),
+            (None, Some(t_url)) => WaybackClient::with_base_urls(
+                egress,
+                cache,
+                gehi_core::provider::WAYBACK_CONFIG_URL,
+                t_url,
+            ),
+            (None, None) => WaybackClient::new(egress, cache),
+        };
+        let wb = Arc::new(client);
 
-        let wb_res = py.detach(move || -> gehi_core::Result<Arc<WaybackClient>> {
-            let _guard = rt.enter();
-            let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
-            let disable_sys_proxy =
-                cfg.disable_system_proxy || cfg.base_url_override.is_some() || wb_cfg_url.is_some();
-            let egress = Arc::new(EgressPool::with_options(
-                cfg.egresses,
-                timeout,
-                cfg.max_retries,
-                cfg.allow_custom_hosts,
-                disable_sys_proxy,
-                cfg.aimd_overrides,
-            )?);
-            let cache = Arc::new(CacheManager::new(cfg.cache)?);
-            let client = match (wb_cfg_url, wb_tilemap_url) {
-                (Some(c_url), Some(t_url)) => {
-                    WaybackClient::with_base_urls(egress, cache, c_url, t_url)
-                }
-                (Some(c_url), None) => WaybackClient::with_base_urls(
-                    egress,
-                    cache,
-                    c_url,
-                    gehi_core::provider::WAYBACK_TILEMAP_BASE_URL,
-                ),
-                (None, Some(t_url)) => WaybackClient::with_base_urls(
-                    egress,
-                    cache,
-                    gehi_core::provider::WAYBACK_CONFIG_URL,
-                    t_url,
-                ),
-                (None, None) => WaybackClient::new(egress, cache),
-            };
-            Ok(Arc::new(client))
-        });
-
-        let wb = wb_res.map_err(|e| to_py_err(py, e))?;
         let mut guard = self
             .wayback
             .write()
@@ -358,6 +344,11 @@ impl PyClient {
             ));
         }
 
+        let effective_disable_system_proxy = disable_system_proxy
+            || base_url_override.is_some()
+            || wayback_config_url.is_some()
+            || wayback_tilemap_base_url.is_some();
+
         let cfg = EngineConfig {
             cache: cache_cfg,
             egresses,
@@ -368,7 +359,7 @@ impl PyClient {
             gdalwarp_bin,
             allow_custom_hosts,
             base_url_override,
-            disable_system_proxy,
+            disable_system_proxy: effective_disable_system_proxy,
             ..EngineConfig::default()
         };
 
@@ -976,18 +967,246 @@ impl PyClient {
         )
     }
 
-    /// Renders a 256x256 Web Mercator (EPSG:3857) XYZ slippy tile as `(rgba_array, png_bytes, meta)`.
-    #[pyo3(signature = (date, z, x, y, match_policy="on_or_before"))]
+    /// Renders a 256×256 or 512×512 Web Mercator (EPSG:3857) XYZ slippy tile as
+    /// `(rgba_array, encoded_bytes, meta)` for Google Earth or Esri Wayback.
+    #[pyo3(signature = (
+        date,
+        z,
+        x,
+        y,
+        match_policy="on_or_before",
+        fallback_levels=0,
+        max_date_diff_days=None,
+        lock_zoom=None,
+        zoom_offset=0,
+        default_fallback=None,
+        default_layer_only=false,
+        provider_include=None,
+        provider_exclude=None,
+        tile_size=256,
+        output_format="png",
+        jpeg_quality=88,
+        source="google",
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn render_xyz_tile<'py>(
         &self,
         py: Python<'py>,
-        date: &Bound<'_, PyAny>,
+        date: Option<&Bound<'_, PyAny>>,
         z: u8,
         x: u32,
         y: u32,
         match_policy: &str,
+        fallback_levels: u8,
+        max_date_diff_days: Option<u32>,
+        lock_zoom: Option<u8>,
+        zoom_offset: i8,
+        default_fallback: Option<bool>,
+        default_layer_only: bool,
+        provider_include: Option<Vec<String>>,
+        provider_exclude: Option<Vec<String>>,
+        tile_size: u32,
+        output_format: &str,
+        jpeg_quality: u8,
+        source: &str,
     ) -> PyResult<PyRenderedXyzTile<'py>> {
-        self.render_xyz_tile_impl(py, date, z, x, y, match_policy)
+        self.render_xyz_tile_impl(
+            py,
+            date,
+            z,
+            x,
+            y,
+            match_policy,
+            fallback_levels,
+            max_date_diff_days,
+            lock_zoom,
+            zoom_offset,
+            default_fallback,
+            default_layer_only,
+            provider_include.unwrap_or_default(),
+            provider_exclude.unwrap_or_default(),
+            tile_size,
+            output_format,
+            jpeg_quality,
+            source,
+        )
+    }
+
+    /// Probes the exact resolved tile metadata (acquisition date, epoch, copyright, fallback depth)
+    /// at geographic point `(lon, lat)` and zoom `zoom` without downloading imagery bytes.
+    #[pyo3(signature = (
+        lon,
+        lat,
+        zoom,
+        date=None,
+        match_policy="on_or_before",
+        fallback_levels=6,
+        max_date_diff_days=None,
+        lock_zoom=None,
+        zoom_offset=0,
+        default_fallback=None,
+        default_layer_only=false,
+        provider_include=None,
+        provider_exclude=None,
+        source="google",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn identify_point<'py>(
+        &self,
+        py: Python<'py>,
+        lon: f64,
+        lat: f64,
+        zoom: u8,
+        date: Option<&Bound<'_, PyAny>>,
+        match_policy: &str,
+        fallback_levels: u8,
+        max_date_diff_days: Option<u32>,
+        lock_zoom: Option<u8>,
+        zoom_offset: i8,
+        default_fallback: Option<bool>,
+        default_layer_only: bool,
+        provider_include: Option<Vec<String>>,
+        provider_exclude: Option<Vec<String>>,
+        source: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.identify_point_impl(
+            py,
+            lon,
+            lat,
+            zoom,
+            date,
+            match_policy,
+            fallback_levels,
+            max_date_diff_days,
+            lock_zoom,
+            zoom_offset,
+            default_fallback,
+            default_layer_only,
+            provider_include.unwrap_or_default(),
+            provider_exclude.unwrap_or_default(),
+            source,
+        )
+    }
+
+    /// Inspects per-tile resolution quality (exact date, fallback zoom, default-layer, missing)
+    /// across an AOI viewport and returns a GeoJSON FeatureCollection QA report.
+    #[pyo3(signature = (
+        aoi,
+        zoom,
+        date=None,
+        match_policy="on_or_before",
+        fallback_levels=6,
+        max_date_diff_days=None,
+        lock_zoom=None,
+        zoom_offset=0,
+        default_fallback=None,
+        default_layer_only=false,
+        provider_include=None,
+        provider_exclude=None,
+        max_tiles=None,
+        source="google",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_viewport<'py>(
+        &self,
+        py: Python<'py>,
+        aoi: &Bound<'_, PyAny>,
+        zoom: u8,
+        date: Option<&Bound<'_, PyAny>>,
+        match_policy: &str,
+        fallback_levels: u8,
+        max_date_diff_days: Option<u32>,
+        lock_zoom: Option<u8>,
+        zoom_offset: i8,
+        default_fallback: Option<bool>,
+        default_layer_only: bool,
+        provider_include: Option<Vec<String>>,
+        provider_exclude: Option<Vec<String>>,
+        max_tiles: Option<usize>,
+        source: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        self.inspect_viewport_impl(
+            py,
+            aoi,
+            zoom,
+            date,
+            match_policy,
+            fallback_levels,
+            max_date_diff_days,
+            lock_zoom,
+            zoom_offset,
+            default_fallback,
+            default_layer_only,
+            provider_include.unwrap_or_default(),
+            provider_exclude.unwrap_or_default(),
+            max_tiles,
+            source,
+        )
+    }
+
+    /// Renders a centered `size × size` Web Mercator patch around `(lon, lat)` at zoom `zoom`
+    /// (for multi-date filmstrip comparison) as `(encoded_bytes, meta)`.
+    #[pyo3(signature = (
+        lon,
+        lat,
+        zoom,
+        size=256,
+        date=None,
+        match_policy="on_or_before",
+        fallback_levels=4,
+        max_date_diff_days=None,
+        lock_zoom=None,
+        zoom_offset=0,
+        default_fallback=None,
+        default_layer_only=false,
+        provider_include=None,
+        provider_exclude=None,
+        output_format="auto",
+        jpeg_quality=88,
+        source="google",
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn render_point_patch<'py>(
+        &self,
+        py: Python<'py>,
+        lon: f64,
+        lat: f64,
+        zoom: u8,
+        size: u32,
+        date: Option<&Bound<'_, PyAny>>,
+        match_policy: &str,
+        fallback_levels: u8,
+        max_date_diff_days: Option<u32>,
+        lock_zoom: Option<u8>,
+        zoom_offset: i8,
+        default_fallback: Option<bool>,
+        default_layer_only: bool,
+        provider_include: Option<Vec<String>>,
+        provider_exclude: Option<Vec<String>>,
+        output_format: &str,
+        jpeg_quality: u8,
+        source: &str,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
+        self.render_point_patch_impl(
+            py,
+            lon,
+            lat,
+            zoom,
+            size,
+            date,
+            match_policy,
+            fallback_levels,
+            max_date_diff_days,
+            lock_zoom,
+            zoom_offset,
+            default_fallback,
+            default_layer_only,
+            provider_include.unwrap_or_default(),
+            provider_exclude.unwrap_or_default(),
+            output_format,
+            jpeg_quality,
+            source,
+        )
     }
 
     /// Dumps validated raw tile JPEGs into `out_dir/{z}/{col}/{row}.jpg` (or custom `format_template`)

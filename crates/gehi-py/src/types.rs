@@ -920,35 +920,7 @@ pub fn parse_compression(
     s: &str,
     jpeg_quality: u8,
 ) -> PyResult<(Compression, bool)> {
-    match s.trim().to_ascii_lowercase().as_str() {
-        "deflate" => Ok((Compression::Deflate, false)),
-        "zstd" => Ok((Compression::Zstd, false)),
-        "lzw" => Ok((Compression::Lzw, false)),
-        "jpeg" | "jpg" => {
-            if !(1..=100).contains(&jpeg_quality) {
-                return Err(to_py_err(
-                    py,
-                    CoreGehiError::invalid_input(format!(
-                        "jpeg_quality must be in 1..=100, got {jpeg_quality}"
-                    )),
-                ));
-            }
-            Ok((
-                Compression::Jpeg {
-                    quality: jpeg_quality,
-                },
-                false,
-            ))
-        }
-        "jpeg_passthrough" | "jpeg-passthrough" => Ok((Compression::Deflate, true)),
-        "none" | "uncompressed" => Ok((Compression::None, false)),
-        other => Err(to_py_err(
-            py,
-            CoreGehiError::invalid_input(format!(
-                "Unknown compression '{other}'; expected one of: 'deflate', 'zstd', 'lzw', 'jpeg', 'jpeg_passthrough', 'none'"
-            )),
-        )),
-    }
+    Compression::parse_with_passthrough(s, jpeg_quality).map_err(|e| to_py_err(py, e))
 }
 
 pub fn parse_resample_mode(py: Python<'_>, s: &str) -> PyResult<ResampleMode> {
@@ -1246,6 +1218,51 @@ pub fn rendered_xyz_to_py<'py>(
     meta.set_item("actual_dates", rendered.actual_dates)?;
 
     Ok((py_arr, png, meta))
+}
+
+pub fn encoded_xyz_meta_to_py<'py>(
+    py: Python<'py>,
+    encoded: &gehi_core::EncodedXyzTile,
+) -> PyResult<Bound<'py, PyDict>> {
+    let meta = PyDict::new(py);
+    meta.set_item("content_type", encoded.content_type)?;
+    meta.set_item("width", encoded.width)?;
+    meta.set_item("height", encoded.height)?;
+    meta.set_item("has_transparency", encoded.has_transparency)?;
+    meta.set_item("source_tiles", encoded.source_tiles)?;
+    meta.set_item("actual_dates", &encoded.actual_dates)?;
+    meta.set_item("min_got_level", encoded.min_got_level)?;
+    meta.set_item("max_got_level", encoded.max_got_level)?;
+    meta.set_item("used_default_layer", encoded.used_default_layer)?;
+    Ok(meta)
+}
+
+pub fn encoded_xyz_to_py<'py>(
+    py: Python<'py>,
+    encoded: gehi_core::EncodedXyzTile,
+    z: u8,
+    x: u32,
+    y: u32,
+    bounds: BBox,
+) -> PyResult<PyRenderedXyzTile<'py>> {
+    let (w, h, rgba) =
+        gehi_core::raster::decode_encoded_xyz_to_rgba(&encoded.bytes, encoded.content_type)
+            .map_err(|e| to_py_err(py, e))?;
+    let arr = Array3::from_shape_vec((h as usize, w as usize, 4), rgba).map_err(|e| {
+        to_py_err(
+            py,
+            CoreGehiError::protocol(format!("Failed to shape XYZ RGBA NumPy array: {e}")),
+        )
+    })?;
+    let py_arr = arr.into_pyarray(py);
+    let bytes = PyBytes::new(py, &encoded.bytes);
+    let meta = encoded_xyz_meta_to_py(py, &encoded)?;
+    meta.set_item("z", z)?;
+    meta.set_item("x", x)?;
+    meta.set_item("y", y)?;
+    meta.set_item("tile_size", encoded.width)?;
+    meta.set_item("bounds", bbox_to_py(py, bounds)?)?;
+    Ok((py_arr, bytes, meta))
 }
 
 /// Bridges an optional Python callable into a `gehi_core::ProgressCallback`.

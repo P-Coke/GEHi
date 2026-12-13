@@ -1,16 +1,20 @@
 use super::PyClient;
 
-use gehi_core::{DownloadOptions, ResolveOptions};
+use gehi_core::provider::{WAYBACK_MAX_ZOOM, WaybackTile, WaybackTileQuery};
+use gehi_core::raster::xyz_tile_bounds;
+use gehi_core::{
+    DateMatchPolicy, DownloadOptions, ResolveOptions, XyzOutputFormat, XyzRenderOptions,
+};
 use numpy::PyArray3;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
 use crate::errors::to_py_err;
 use crate::types::{
-    PyRenderedXyzTile, fetched_tile_to_py, parse_aoi, parse_clear_scope, parse_date,
-    parse_match_policy, parse_optional_date, parse_resample_mode, parse_source, py_to_tile_plan,
-    quadtree_packet_to_py, raster_buffer_to_py, rendered_xyz_to_py, tile_plan_to_py,
-    to_py_via_serde, wayback_raster_buffer_to_py,
+    PyRenderedXyzTile, encoded_xyz_meta_to_py, encoded_xyz_to_py, fetched_tile_to_py, parse_aoi,
+    parse_clear_scope, parse_match_policy, parse_optional_date, parse_resample_mode, parse_source,
+    py_to_tile_plan, quadtree_packet_to_py, raster_buffer_to_py, rendered_xyz_to_py,
+    tile_plan_to_py, to_py_via_serde, wayback_raster_buffer_to_py,
 };
 use gehi_core::GehiError as CoreGehiError;
 
@@ -168,23 +172,338 @@ impl PyClient {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_xyz_tile_impl<'py>(
         &self,
         py: Python<'py>,
-        date: &Bound<'_, PyAny>,
+        date: Option<&Bound<'_, PyAny>>,
         z: u8,
         x: u32,
         y: u32,
         match_policy: &str,
+        fallback_levels: u8,
+        max_date_diff_days: Option<u32>,
+        lock_zoom: Option<u8>,
+        zoom_offset: i8,
+        default_fallback: Option<bool>,
+        default_layer_only: bool,
+        provider_include: Vec<String>,
+        provider_exclude: Vec<String>,
+        tile_size: u32,
+        output_format: &str,
+        jpeg_quality: u8,
+        source: &str,
     ) -> PyResult<PyRenderedXyzTile<'py>> {
-        let target_date = parse_date(py, date)?;
+        let target_date = parse_optional_date(py, date)?;
         let policy = parse_match_policy(py, match_policy)?;
+        let fmt = XyzOutputFormat::parse_str(output_format).map_err(|e| to_py_err(py, e))?;
+        let src = parse_source(py, source)?;
+        let allow_default = default_fallback.unwrap_or(policy != DateMatchPolicy::Exact);
 
-        let engine = self.get_engine(py)?;
-        let rendered = self.block_on(py, async move {
-            engine.render_xyz_tile(target_date, z, x, y, policy).await
-        })?;
-        rendered_xyz_to_py(py, rendered)
+        match src {
+            gehi_core::provider::ImagerySource::Google => {
+                // Fast backwards-compatible path for legacy 5-arg PNG calls.
+                if let Some(d) = target_date
+                    && tile_size == 256
+                    && fmt == XyzOutputFormat::Png
+                    && fallback_levels == 0
+                    && max_date_diff_days.is_none()
+                    && lock_zoom.is_none()
+                    && zoom_offset == 0
+                    && default_fallback.is_none()
+                    && !default_layer_only
+                    && provider_include.is_empty()
+                    && provider_exclude.is_empty()
+                {
+                    let engine = self.get_engine(py)?;
+                    let rendered = self.block_on(py, async move {
+                        engine.render_xyz_tile(d, z, x, y, policy).await
+                    })?;
+                    return rendered_xyz_to_py(py, rendered);
+                }
+
+                let opts = XyzRenderOptions {
+                    target_date,
+                    match_policy: policy,
+                    fallback_levels: fallback_levels.min(8),
+                    max_date_diff_days,
+                    source_zoom_override: lock_zoom,
+                    zoom_offset: zoom_offset.clamp(-4, 2),
+                    allow_default_layer_fallback: allow_default,
+                    default_layer_only,
+                    provider_include,
+                    provider_exclude,
+                    output_format: fmt,
+                    jpeg_quality: jpeg_quality.clamp(40, 100),
+                    tile_size,
+                };
+                let engine = self.get_engine(py)?;
+                let encoded = self.block_on(py, async move {
+                    engine.render_xyz_tile_with_options(z, x, y, &opts).await
+                })?;
+                let bounds = xyz_tile_bounds(z, x, y).map_err(|e| to_py_err(py, e))?;
+                encoded_xyz_to_py(py, encoded, z, x, y, bounds)
+            }
+            gehi_core::provider::ImagerySource::Wayback => {
+                let wb = self.get_wayback(py)?;
+                let query = WaybackTileQuery {
+                    release_num: None,
+                    target_date,
+                    match_policy: policy,
+                    max_date_diff_days,
+                };
+                let encoded = self.block_on(py, async move {
+                    wb.fetch_xyz_tile_with_query(
+                        &query,
+                        WaybackTile { z, x, y },
+                        tile_size,
+                        fmt,
+                        jpeg_quality.clamp(40, 100),
+                    )
+                    .await
+                })?;
+                let bounds = xyz_tile_bounds(z, x, y).map_err(|e| to_py_err(py, e))?;
+                encoded_xyz_to_py(py, encoded, z, x, y, bounds)
+            }
+            gehi_core::provider::ImagerySource::All => Err(to_py_err(
+                py,
+                CoreGehiError::invalid_input(
+                    "render_xyz_tile() requires a single source ('google' or 'wayback'), not 'all'",
+                ),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn identify_point_impl<'py>(
+        &self,
+        py: Python<'py>,
+        lon: f64,
+        lat: f64,
+        zoom: u8,
+        date: Option<&Bound<'_, PyAny>>,
+        match_policy: &str,
+        fallback_levels: u8,
+        max_date_diff_days: Option<u32>,
+        lock_zoom: Option<u8>,
+        zoom_offset: i8,
+        default_fallback: Option<bool>,
+        default_layer_only: bool,
+        provider_include: Vec<String>,
+        provider_exclude: Vec<String>,
+        source: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let target_date = parse_optional_date(py, date)?;
+        let policy = parse_match_policy(py, match_policy)?;
+        let src = parse_source(py, source)?;
+        let allow_default = default_fallback.unwrap_or(policy != DateMatchPolicy::Exact);
+
+        let report = match src {
+            gehi_core::provider::ImagerySource::Google => {
+                let opts = XyzRenderOptions {
+                    target_date,
+                    match_policy: policy,
+                    fallback_levels: fallback_levels.min(8),
+                    max_date_diff_days,
+                    source_zoom_override: lock_zoom,
+                    zoom_offset: zoom_offset.clamp(-4, 2),
+                    allow_default_layer_fallback: allow_default,
+                    default_layer_only,
+                    provider_include,
+                    provider_exclude,
+                    ..XyzRenderOptions::default()
+                };
+                let engine = self.get_engine(py)?;
+                self.block_on(py, async move {
+                    engine.identify_point_tile(lon, lat, zoom, &opts).await
+                })?
+            }
+            gehi_core::provider::ImagerySource::Wayback => {
+                let wb = self.get_wayback(py)?;
+                let eff_z = lock_zoom.unwrap_or(zoom).min(WAYBACK_MAX_ZOOM);
+                let query = WaybackTileQuery {
+                    release_num: None,
+                    target_date,
+                    match_policy: policy,
+                    max_date_diff_days,
+                };
+                self.block_on(py, async move {
+                    wb.identify_point_with_query(lon, lat, eff_z, &query).await
+                })?
+            }
+            gehi_core::provider::ImagerySource::All => {
+                return Err(to_py_err(
+                    py,
+                    CoreGehiError::invalid_input(
+                        "identify_point() requires a single source ('google' or 'wayback'), not 'all'",
+                    ),
+                ));
+            }
+        };
+        to_py_via_serde(py, &report)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn inspect_viewport_impl<'py>(
+        &self,
+        py: Python<'py>,
+        aoi: &Bound<'_, PyAny>,
+        zoom: u8,
+        date: Option<&Bound<'_, PyAny>>,
+        match_policy: &str,
+        fallback_levels: u8,
+        max_date_diff_days: Option<u32>,
+        lock_zoom: Option<u8>,
+        zoom_offset: i8,
+        default_fallback: Option<bool>,
+        default_layer_only: bool,
+        provider_include: Vec<String>,
+        provider_exclude: Vec<String>,
+        max_tiles: Option<usize>,
+        source: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let parsed_aoi = parse_aoi(py, aoi)?;
+        let target_date = parse_optional_date(py, date)?;
+        let policy = parse_match_policy(py, match_policy)?;
+        let src = parse_source(py, source)?;
+        let allow_default = default_fallback.unwrap_or(policy != DateMatchPolicy::Exact);
+
+        let grid = match src {
+            gehi_core::provider::ImagerySource::Google => {
+                let opts = XyzRenderOptions {
+                    target_date,
+                    match_policy: policy,
+                    fallback_levels: fallback_levels.min(8),
+                    max_date_diff_days,
+                    source_zoom_override: lock_zoom,
+                    zoom_offset: zoom_offset.clamp(-4, 2),
+                    allow_default_layer_fallback: allow_default,
+                    default_layer_only,
+                    provider_include,
+                    provider_exclude,
+                    ..XyzRenderOptions::default()
+                };
+                let engine = self.get_engine(py)?;
+                self.block_on(py, async move {
+                    engine
+                        .inspect_viewport_tiles(&parsed_aoi, zoom, &opts, max_tiles)
+                        .await
+                })?
+            }
+            gehi_core::provider::ImagerySource::Wayback => {
+                let wb = self.get_wayback(py)?;
+                let eff_z = lock_zoom.unwrap_or(zoom).min(WAYBACK_MAX_ZOOM);
+                let query = WaybackTileQuery {
+                    release_num: None,
+                    target_date,
+                    match_policy: policy,
+                    max_date_diff_days,
+                };
+                self.block_on(py, async move {
+                    wb.inspect_viewport_with_query(&parsed_aoi, eff_z, &query, max_tiles)
+                        .await
+                })?
+            }
+            gehi_core::provider::ImagerySource::All => {
+                return Err(to_py_err(
+                    py,
+                    CoreGehiError::invalid_input(
+                        "inspect_viewport() requires a single source ('google' or 'wayback'), not 'all'",
+                    ),
+                ));
+            }
+        };
+        to_py_via_serde(py, &grid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_point_patch_impl<'py>(
+        &self,
+        py: Python<'py>,
+        lon: f64,
+        lat: f64,
+        zoom: u8,
+        size: u32,
+        date: Option<&Bound<'_, PyAny>>,
+        match_policy: &str,
+        fallback_levels: u8,
+        max_date_diff_days: Option<u32>,
+        lock_zoom: Option<u8>,
+        zoom_offset: i8,
+        default_fallback: Option<bool>,
+        default_layer_only: bool,
+        provider_include: Vec<String>,
+        provider_exclude: Vec<String>,
+        output_format: &str,
+        jpeg_quality: u8,
+        source: &str,
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyDict>)> {
+        let target_date = parse_optional_date(py, date)?;
+        let policy = parse_match_policy(py, match_policy)?;
+        let fmt = XyzOutputFormat::parse_str(output_format).map_err(|e| to_py_err(py, e))?;
+        let src = parse_source(py, source)?;
+        let eff_size = size.clamp(64, 512);
+        let eff_quality = jpeg_quality.clamp(40, 100);
+        let allow_default = default_fallback.unwrap_or(policy != DateMatchPolicy::Exact);
+
+        let encoded = match src {
+            gehi_core::provider::ImagerySource::Google => {
+                let opts = XyzRenderOptions {
+                    target_date,
+                    match_policy: policy,
+                    fallback_levels: fallback_levels.min(8),
+                    max_date_diff_days,
+                    source_zoom_override: lock_zoom,
+                    zoom_offset: zoom_offset.clamp(-4, 2),
+                    allow_default_layer_fallback: allow_default,
+                    default_layer_only,
+                    provider_include,
+                    provider_exclude,
+                    output_format: fmt,
+                    jpeg_quality: eff_quality,
+                    tile_size: 256,
+                };
+                let engine = self.get_engine(py)?;
+                self.block_on(py, async move {
+                    engine
+                        .render_point_patch(lon, lat, zoom, eff_size, &opts)
+                        .await
+                })?
+            }
+            gehi_core::provider::ImagerySource::Wayback => {
+                let wb = self.get_wayback(py)?;
+                let eff_z = lock_zoom.unwrap_or(zoom).min(WAYBACK_MAX_ZOOM);
+                let query = WaybackTileQuery {
+                    release_num: None,
+                    target_date,
+                    match_policy: policy,
+                    max_date_diff_days,
+                };
+                self.block_on(py, async move {
+                    wb.render_point_patch_with_query(
+                        (lon, lat),
+                        eff_z,
+                        eff_size,
+                        &query,
+                        fmt,
+                        eff_quality,
+                    )
+                    .await
+                })?
+            }
+            gehi_core::provider::ImagerySource::All => {
+                return Err(to_py_err(
+                    py,
+                    CoreGehiError::invalid_input(
+                        "render_point_patch() requires a single source ('google' or 'wayback'), not 'all'",
+                    ),
+                ));
+            }
+        };
+
+        let bytes = PyBytes::new(py, &encoded.bytes);
+        let meta = encoded_xyz_meta_to_py(py, &encoded)?;
+        Ok((bytes, meta))
     }
 
     pub(super) fn dbroot_info_impl<'py>(

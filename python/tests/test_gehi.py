@@ -548,6 +548,37 @@ class TestMockServerEndToEnd(unittest.TestCase):
                 self.assertGreater(xyz_meta["source_tiles"], 0)
                 self.assertIn("2020-05-15", xyz_meta["actual_dates"])
 
+                # 7b. Interactive 512px JPEG XYZ tile + identify_point + inspect_viewport + render_point_patch
+                xyz512_arr, jpg512_bytes, xyz512_meta = client.render_xyz_tile(
+                    "2020-05-15",
+                    2,
+                    2,
+                    1,
+                    tile_size=512,
+                    output_format="jpeg",
+                    jpeg_quality=88,
+                    fallback_levels=4,
+                )
+                self.assertEqual(xyz512_arr.shape, (512, 512, 4))
+                self.assertTrue(jpg512_bytes.startswith(b"\xff\xd8"))
+                self.assertEqual(xyz512_meta["content_type"], "image/jpeg")
+                self.assertEqual(xyz512_meta["tile_size"], 512)
+
+                ident = client.identify_point(45.0, 45.0, 3, date="2020-05-15")
+                self.assertTrue(ident["found"])
+                self.assertEqual(ident["actual_date"], "2020-05-15")
+
+                qa = client.inspect_viewport(aoi, 3, date="2020-05-15")
+                self.assertGreater(qa["resolved_tiles"], 0)
+                self.assertEqual(qa["geojson"]["type"], "FeatureCollection")
+
+                patch_bytes, patch_meta = client.render_point_patch(
+                    45.0, 45.0, 3, size=128, date="2020-05-15", output_format="jpeg"
+                )
+                self.assertTrue(patch_bytes.startswith(b"\xff\xd8"))
+                self.assertEqual(patch_meta["width"], 128)
+                self.assertEqual(patch_meta["height"], 128)
+
                 # 8. download_geotiff with progress_cb, world_file, preview_png, provenance_json
                 out_tif = tmp_path / "out.tif"
                 preview_png = tmp_path / "preview.png"
