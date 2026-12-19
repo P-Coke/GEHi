@@ -44,6 +44,6 @@ Tell your agent (Claude Code, Codex, Cursor, Antigravity, Windsurf, OpenCode, Cl
 | Tier | Path | Loaded When | Purpose |
 | :--- | :--- | :--- | :--- |
 | **L0** | `skills/gehi/SKILL.md` frontmatter | Always (~60 tokens) | Discovery & negative triggers (excludes Sentinel-2/Landsat/DEM/OSM) |
-| **L1** | `skills/gehi/SKILL.md` body | On activation (40 lines / ~1.8 KB) | Preflight, 6-row task router, 5 hard guardrails (CI size-gated) |
+| **L1** | `skills/gehi/SKILL.md` body | On activation (~41 lines / ~1.8 KB) | Preflight, 7-row task router, 5 hard guardrails (CI size-gated) |
 | **L2** | `skills/gehi/references/` & `assets/` | On demand (0 tokens until read) | Detailed CLI/SDK/workflow/troubleshooting docs & schema-validated templates |
 | **L3** | `skills/gehi/scripts/` | Executed directly (0 source tokens) | Pure-stdlib `ensure_gehi.py` bootstrapper & `summarize_catalog.py` token-saving summarizer |

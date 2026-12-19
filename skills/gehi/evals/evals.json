@@ -59,6 +59,20 @@
       "expected_commands": ["gehi dump", "--source wayback"]
     },
     {
+      "id": "pos_cn_serve_wmts_qgis",
+      "should_trigger": true,
+      "prompt": "帮我启动一个本地 GEHi 瓦片服务，让 QGIS 通过 WMTS 512px 加载 Google 和 Esri 聚合历史影像并支持点位识别",
+      "expected_files": ["references/recipes.md", "references/workflow.md"],
+      "expected_commands": ["gehi serve", "WMTSCapabilities.xml"]
+    },
+    {
+      "id": "pos_en_python_identify_patch",
+      "should_trigger": true,
+      "prompt": "Write a Python script using gehi.Client to identify the real satellite capture date at (116.39, 39.91) on Esri Wayback and render a 256px point patch.",
+      "expected_files": ["references/python-api.md"],
+      "expected_commands": ["identify_point", "render_point_patch"]
+    },
+    {
       "id": "neg_sentinel2_cloud_mask",
       "should_trigger": false,
       "prompt": "Download Sentinel-2 L2A bands B04 and B08 from Planetary Computer and compute NDVI with SCL cloud masking."

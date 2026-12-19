@@ -103,6 +103,18 @@ def _probe_cli_version(cli_path: str) -> str | None:
 
 
 def find_cli(os_name: str, binary_name: str, extra_dirs: list[Path] | None = None) -> dict[str, Any]:
+    env_bin = os.environ.get("GEHI_BIN", "").strip()
+    if env_bin:
+        env_path = Path(env_bin).expanduser()
+        if env_path.is_file():
+            resolved = env_path.resolve()
+            return {
+                "installed": True,
+                "path": str(resolved),
+                "in_path": resolved.parent in _path_entries(),
+                "version": _probe_cli_version(str(resolved)),
+            }
+
     which_hit = shutil.which("gehi") or shutil.which(binary_name)
     if which_hit:
         return {
@@ -115,6 +127,9 @@ def find_cli(os_name: str, binary_name: str, extra_dirs: list[Path] | None = Non
     search_dirs: list[Path] = []
     if extra_dirs:
         search_dirs.extend(extra_dirs)
+    cwd = Path.cwd()
+    if (cwd / "Cargo.toml").is_file():
+        search_dirs.extend([cwd / "target" / "release-cli", cwd / "target" / "release"])
     search_dirs.extend(_candidate_user_bin_dirs(os_name))
 
     seen: set[Path] = set()

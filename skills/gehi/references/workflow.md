@@ -7,7 +7,8 @@ Read this guide only for multi-step orchestration, ambiguous user requests, or q
 | Scenario | Recommended Runtime | Why |
 | :--- | :--- | :--- |
 | Date discovery, single/multi-date downloads, COG/STAC, GPKG/MBTiles, 100+ polygon batches | **`gehi` CLI** (`scripts/ensure_gehi.py --install cli`) | Zero Python env pollution; deterministic JSON envelope & exit codes (`0/2/3/4/5/6/7/130`). |
-| In-memory NumPy arrays (`read_array`), GeoPandas `GeoDataFrame`, PyTorch/ML pipelines, XYZ tile server | **Python SDK** (`scripts/ensure_gehi.py --install python`) | Zero-copy `(H, W, C)` uint8 NumPy arrays & `features_from_geodataframe`. |
+| Interactive desktop timeline, dual-source (`Google + Esri`) browsing & Tile Identify in QGIS 3.40–4.0+ | **`gehi serve` + QGIS Plugin** (`qgis/gehi_qgis/`) | Native WMTS 512px, dual-source timeline, click-to-identify with real Wayback capture dates & multi-zoom tree. |
+| In-memory NumPy arrays (`read_array`), GeoPandas `GeoDataFrame`, `identify_point` / `render_point_patch`, PyTorch/ML pipelines | **Python SDK** (`scripts/ensure_gehi.py --install python`) | Zero-copy `(H, W, C)` uint8 NumPy arrays, shared Google/Wayback cache pool, and interactive helpers. |
 | GitHub Releases unreachable/blocked on host, but PyPI mirror works | **Python SDK fallback** (`pip install gehi`) | Allows full execution via Python SDK without downloading GitHub binaries. |
 
 ## 2. Standard 4-Stage Execution Loop
@@ -41,7 +42,7 @@ Pause and ask the user before proceeding whenever any of the following occurs:
 Before declaring a download complete, inspect the JSON envelope and report:
 
 - **Outputs**: Exact file path(s), CRS (`EPSG:4326` / `EPSG:3857` / target CRS), dimensions (`width × height × bands`), and size (`bytes_written`).
-- **Date Honesty**: `actual_dates`, `exact_date_ratio`, `missing_tiles`, and `fallback_zoom_tiles`.
+- **Date Honesty**: `actual_dates`, `exact_date_ratio`, `missing_tiles`, and `fallback_zoom_tiles` (for Esri Wayback, distinguish Wayback release date vs real satellite capture date `SRC_DATE` returned by `identify`).
 - **Encoding Transparency**: `effective_compression` (`jpeg_passthrough` vs `deflate` fallback) and `grid_snapped_to_tiles` (`true` means extent snapped outward to 256 px tile boundaries).
 - **Batch Completeness**: `succeeded` / `total` / `failed`, `job_dir`, and `failed_tasks.csv` path if `failed > 0` (with exact `--resume` command).
 - **Visual Spot-Check (Optional)**: When the agent supports vision and the user cares about clouds/artifacts, pass `--preview-png ./preview.png` and inspect the rendered PNG.

@@ -28,8 +28,15 @@ Run `gehi doctor` **before** blind retries on any exit `5` or `6`:
 
 - Default mode honors system proxy settings unless `--no-proxy` is passed.
 - `--no-proxy` forces direct connections and ignores system proxies, `--proxy`, `--proxy-file`, and `GEHI_PROXIES`.
-- For large jobs or rate limits, supply multiple proxies via repeatable `--proxy http://127.0.0.1:10808 --proxy http://127.0.0.1:10809`, `GEHI_PROXIES`, or `--proxy-file ./proxies.toml` (supports `.txt`, `.json`, `.toml`), optionally adding `--include-direct`. Each egress runs its own HTTP/2 pool (`connections=8`, AIMD `min=16, initial=48, max=512`).
+- For large jobs or rate limits, supply multiple proxies via repeatable `--proxy http://127.0.0.1:10808 --proxy http://127.0.0.1:10809`, `GEHI_PROXIES`, or `--proxy-file ./proxies.toml` (supports `.txt`, `.json`, `.toml`), optionally adding `--include-direct`. Each egress runs its own HTTP/2 pool (CLI defaults: `connections=8`, AIMD `min=16, initial=48, max=512`; `gehi serve` interactive defaults: `connections=2`, `min=8, initial=48`, `--cache full` 2 GiB cap).
 - Proxy credentials (`user:pass@`) are automatically redacted in logs, diagnostics, and error messages.
+
+## `gehi serve` Security & Control-Plane Notes
+
+- Binding `--host 0.0.0.0` (or any non-loopback address) with `--no-auth` fails fast with exit `2` unless `--allow-insecure-remote` is explicitly passed.
+- CORS allows loopback origins (`localhost` / `127.0.0.1` / `::1`) only; external web origins cannot call local admin/export endpoints.
+- `POST /api/config` rejects conflicting `{"no_proxy": true, "proxies": [...]}` with HTTP `400`; sending only `{"proxies": [...]}` cleanly clears a previous `no_proxy` flag.
+- If `GET /api/dates?source=all` or `GET /api/point-dates?source=all` encounters a transient failure on one provider, the surviving provider still returns HTTP `200` with details in `warnings[]`.
 
 ## Batch Job Ledger & `--resume`
 

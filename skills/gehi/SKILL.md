@@ -2,9 +2,10 @@
 name: gehi
 description: >-
   Query and download Google Earth & Esri Wayback historical satellite imagery
-  (GeoTIFF/COG/GPKG/MBTiles/STAC) via GEHi CLI or Python SDK. Use for
-  historical imagery, 谷歌地球历史卫星影像, Wayback, or multi-polygon batches.
-  Do NOT use for Sentinel-2, Landsat, MODIS, DEM, or OSM vector downloads.
+  (GeoTIFF/COG/GPKG/MBTiles/STAC) via GEHi CLI, Python SDK, or local QGIS WMTS
+  server. Use for historical imagery, 谷歌地球历史卫星影像, Wayback, QGIS WMTS,
+  or multi-polygon batches. Do NOT use for Sentinel-2, Landsat, MODIS, DEM, or
+  OSM vector downloads.
 license: MIT
 compatibility: CLI-first (`gehi` binary via scripts/ensure_gehi.py); Python wheel on demand.
 metadata:
@@ -19,7 +20,7 @@ JSON stdout (`ok/data/error/telemetry`); progress on stderr.
 
 ## 0. Preflight
 - Inspect: `python scripts/ensure_gehi.py`
-- Missing CLI: `python scripts/ensure_gehi.py --install cli` (use `cli_path` if not on `PATH`).
+- Missing CLI: `python scripts/ensure_gehi.py --install cli` (use `cli.path` if `cli.in_path` is `false`).
 - Python script needed: `python scripts/ensure_gehi.py --install python`
 
 ## 1. Route by Task (Read ONLY needed file)
@@ -28,8 +29,8 @@ JSON stdout (`ok/data/error/telemetry`); progress on stderr.
 | Check dates | `gehi dates --source all`; `references/recipes.md` |
 | Single-AOI download / COG / GPKG / STAC | `gehi plan` → `gehi download`; `references/recipes.md` |
 | Multi-polygon / multi-year batch | `gehi catalog` → `scripts/summarize_catalog.py` → `gehi batch`; `assets/` |
-| Local XYZ/WMTS tile server (QGIS) | `gehi serve`; `references/recipes.md` |
-| NumPy / GeoPandas / Python SDK | `references/python-api.md` |
+| Local XYZ/WMTS server & QGIS plugin | `gehi serve` (`qgis/gehi_qgis/`); `references/recipes.md` |
+| NumPy / GeoPandas / Python SDK (`identify_point`, `render_point_patch`) | `references/python-api.md` |
 | Checkpoints, source choice & QC | `references/workflow.md` |
 | Non-zero exit (`2/3/4/5/6/7/130`) | `references/troubleshooting.md` |
 

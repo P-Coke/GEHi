@@ -208,6 +208,15 @@ class TestSkillProgressiveContract(unittest.TestCase):
             for ref in c.get("expected_files", []):
                 self.assertTrue((SKILL_DIR / ref).exists(), f"Eval {c['id']} references missing {ref}")
 
+    def test_references_stay_aligned_with_server_and_interactive_python_apis(self) -> None:
+        recipes = (SKILL_DIR / "references" / "recipes.md").read_text(encoding="utf-8")
+        for token in ("gehi serve", "WMTSCapabilities.xml", "/api/point-dates", "metadataLayerUrl"):
+            self.assertIn(token, recipes, f"recipes.md missing expected server/Wayback token: {token}")
+
+        py_api = (SKILL_DIR / "references" / "python-api.md").read_text(encoding="utf-8")
+        for token in ("identify_point", "inspect_viewport", "render_point_patch", "tile_size=256"):
+            self.assertIn(token, py_api, f"python-api.md missing expected SDK token: {token}")
+
 
 class TestEnsureGehiScript(unittest.TestCase):
     def test_inspect_mode_returns_valid_json(self) -> None:
@@ -314,6 +323,23 @@ class TestEnsureGehiScript(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mod.extract_single_binary(evil_zip, "gehi.exe", tmp_path / "out" / "gehi.exe")
 
+    def test_find_cli_honors_gehi_bin_env(self) -> None:
+        mod = _load_script_module("ensure_gehi.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_cli = Path(tmp) / "gehi-custom"
+            fake_cli.write_bytes(b"stub")
+            old = os.environ.get("GEHI_BIN")
+            os.environ["GEHI_BIN"] = str(fake_cli)
+            try:
+                res = mod.find_cli("windows", "gehi.exe")
+                self.assertTrue(res["installed"])
+                self.assertEqual(Path(res["path"]).resolve(), fake_cli.resolve())
+            finally:
+                if old is None:
+                    os.environ.pop("GEHI_BIN", None)
+                else:
+                    os.environ["GEHI_BIN"] = old
+
 
 class TestSummarizeCatalogScript(unittest.TestCase):
     def test_summarize_dates_json_catalog_csv_and_matrix_csv(self) -> None:
@@ -365,6 +391,49 @@ class TestSummarizeCatalogScript(unittest.TestCase):
         self.assertEqual(s_mat["per_year_hits"], {"2020": 1, "2022": 1, "2024": 1})
         md_mat = mod.render_markdown(s_mat)
         self.assertIn("2/3", md_mat)
+
+        # 4. gehi-server GET /api/dates `timeline` JSON format
+        srv_timeline = json.dumps(
+            {
+                "ok": True,
+                "source": "all",
+                "zoom": 16,
+                "timeline": [
+                    {"source": "google", "date": "2024-09-10", "coverage_ratio": 0.92, "tile_count": 12},
+                    {"source": "wayback", "date": "2024-02-15", "coverage_ratio": 0.85, "tile_count": 10, "release_num": 64776},
+                    {"source": "wayback", "date": "2020-01-01", "coverage_ratio": 0.25, "tile_count": 3, "release_num": 10001},
+                ],
+            }
+        )
+        s_srv = mod.summarize_text(srv_timeline, min_coverage=0.8, max_rows=10)
+        self.assertEqual(s_srv["kind"], "dates_json")
+        self.assertEqual(s_srv["total_matched"], 2)
+        self.assertEqual(s_srv["rows"][0]["date"], "2024-09-10")
+        self.assertEqual(s_srv["rows"][1]["release_num"], 64776)
+        md_srv = mod.render_markdown(s_srv)
+        self.assertIn("wayback (r64776)", md_srv)
+
+        # 5. gehi dates --point --source wayback (empty dates: [], populated releases: [...])
+        wb_point = json.dumps(
+            {
+                "ok": True,
+                "command": "dates",
+                "data": {
+                    "source": "wayback",
+                    "zoom": 17,
+                    "all_dates": ["2024-02-15", "2022-06-01"],
+                    "dates": [],
+                    "releases": [
+                        {"release_num": 64776, "release_date": "2024-02-15"},
+                        {"release_num": 45134, "release_date": "2022-06-01"},
+                    ],
+                },
+            }
+        )
+        s_wb = mod.summarize_text(wb_point, max_rows=10)
+        self.assertEqual(s_wb["kind"], "dates_json")
+        self.assertEqual(s_wb["total_matched"], 2)
+        self.assertEqual(s_wb["rows"][0]["release_num"], 64776)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,14 @@ All commands accept global flags before or after the subcommand. AOI subcommands
 
 **Vector inputs (`--aoi`)**: `.geojson`, `.shp`, `.gpkg`, `.kml`, `.kmz`, `.wkt` — automatically reprojected to `EPSG:4326` (WGS84). Use `--id-field <COL>` to map a vector attribute to `feature_id` for multi-feature splitting.
 
+**Zoom ↔ Ground Resolution (GSD)** (`156543 * cos(lat) / 2^z` m/px; multiply equator value by `cos(lat)`, e.g. `~0.77` at 40°N):
+- `z=15`: ~4.8 m (3.7 m @ 40°N) | `z=16`: ~2.4 m (1.8 m @ 40°N) | `z=17`: ~1.2 m (0.9 m @ 40°N) | `z=18`: ~0.6 m (0.46 m @ 40°N) | `z=19`: ~0.3 m (0.23 m @ 40°N).
+
+**Choosing `--source`**:
+- `google`: Deepest historical archive (2000s+), native `EPSG:4326`, exact acquisition dates.
+- `wayback`: Esri World Imagery Wayback (2014+), native `EPSG:3857`, uniform color balance, strong fallback for cloudy/sparse Google periods (release date ≠ real capture date; use `identify` for `SRC_DATE`).
+- `all`: Joint discovery in `dates` / `catalog` / `gehi serve`, and mixed-source GeoTIFF export in `batch --pack tif`.
+
 ## Global Flags
 
 | Flag | Env | Default | Purpose |
@@ -190,13 +198,15 @@ gehi cache prune --max-gb 2.0
 gehi cache clear --scope meta       # scopes: all | meta | tiles | dbroot | packets | negative
 ```
 
-## 9. `serve` — Local XYZ / WMTS Tile & Control-Plane Server (QGIS / Desktop GIS)
+- **Esri Wayback fast query & streaming download**: AOI discovery (`dates` / `catalog`) uses 2D bundle-aligned `tilemap` block probing (real viewport `coverage_ratio` + automatic 1×1 fallback), whole-tile change caching, and empty-zoom pruning; GeoTIFF downloads use uncapped AIMD/BBR cross-row sliding-window streaming with cross-release JPEG cache deduplication.
 
-Starts a high-performance local HTTP/1.1 server (`--cache full` default 2 GiB disk cache + TurboJPEG SIMD + Single-Flight L1 + Center-First `PriorityGate`), prints a single-line JSON readiness handshake on `stdout`, and serves until Ctrl+C (or stdin EOF with `--watch-stdin`).
+## 9. `serve` — Local XYZ / WMTS Tile & Control-Plane Server (QGIS 3.40–4.0+ Plugin)
+
+Starts a high-performance local HTTP/1.1 server (`--cache full` default 2 GiB disk cache, `--connections 2`, `--min-concurrency 8`, initial `48`, `--l1-rendered-mb 256`, `--l1-decoded-mb 96`, `--tile-quality 88`, TurboJPEG SIMD, Single-Flight L1, Center-First `PriorityGate`, and background prewarm for both Google Keyhole & `wayback.maptiles.arcgis.com`), prints a single-line JSON readiness handshake on `stdout`, and serves until Ctrl+C (or stdin EOF with `--watch-stdin`).
 
 ```bash
-# Default loopback binding with auto-generated 32-char auth token and ephemeral port
-gehi serve --watch-stdin
+# Default loopback binding with auto-generated 32-char auth token and ephemeral port (used by qgis/gehi_qgis/)
+gehi serve --port 0 --watch-stdin
 
 # Local manual QGIS testing on fixed port without token auth (loopback-only unless --allow-insecure-remote)
 gehi serve --host 127.0.0.1 --port 8765 --no-auth
@@ -204,6 +214,10 @@ gehi serve --host 127.0.0.1 --port 8765 --no-auth
 
 Key endpoints:
 - **XYZ tiles**: `GET /tiles/{google|google_default|wayback}/{latest|YYYY-MM-DD|r<num>}/{z}/{x}/{y}.{auto|jpg|png}?tile_size=256|512&policy=on_or_before&fallback=6&lock_zoom=&default_fallback=`
-- **WMTS 1.0.0** (recommended for QGIS 96 DPI 512px tiles): `GET /wmts/{source}/{date}/WMTSCapabilities.xml`
-- **Interactive metadata & viewport**: `GET /api/dates`, `GET /api/identify`, `GET /api/qa-grid`, `GET /api/filmstrip/tile`, `POST /api/viewport`, `POST /api/prefetch`
-- **Async jobs & admin**: `POST /api/plan`, `POST /api/jobs/{download|catalog|batch}`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/events` (SSE), `DELETE /api/jobs/{id}`, `GET /api/health`, `GET /api/metrics`, `POST /api/config`, `POST /api/cache/clear`
+- **WMTS 1.0.0** (recommended for QGIS 96 DPI 512px tiles): `GET /wmts/{source}/{date}/WMTSCapabilities.xml` (`GoogleMapsCompatible512` & `GoogleMapsCompatible`)
+- **Interactive metadata & dual-source discovery**:
+  - `GET /api/dates?bbox=...&z=...&source=google|wayback|all` (unilateral fault tolerance when `source=all`; real Wayback `coverage_ratio`)
+  - `GET /api/point-dates?lon=...&lat=...&source=google|wayback|all&min_zoom=10&max_zoom=20&fallback=0` (cross-zoom point history with per-record `source`, `tile_id`, `tile_bounds`, and `gsd_m`)
+  - `GET /api/identify` (Google tile provenance + Esri Wayback real capture date `SRC_DATE`, sensor/provider `NICE_DESC`/`NICE_NAME`, `SRC_RES`, `SRC_ACC` via `metadataLayerUrl`)
+  - `GET /api/qa-grid`, `GET /api/filmstrip/tile`, `POST /api/viewport`, `POST /api/prefetch`
+- **Async jobs & admin** (`32 MiB` body limit on `/api/plan` & `/api/jobs/*`; supports `stac_json` & preserves `compression` in COG/overviews): `POST /api/plan`, `POST /api/jobs/{download|catalog|batch}`, `GET /api/jobs/{id}`, `GET /api/jobs/{id}/events` (SSE with Lagged terminal recovery), `DELETE /api/jobs/{id}`, `GET /api/health`, `GET /api/metrics`, `POST /api/config`, `POST /api/cache/clear`

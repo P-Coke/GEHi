@@ -37,7 +37,7 @@ def _summarize_dates_json(payload: dict[str, Any], min_coverage: float, max_rows
     source = str(data.get("source", "google"))
     zoom = data.get("zoom")
 
-    if isinstance(data.get("records"), list):
+    if isinstance(data.get("records"), list) and data["records"]:
         for rec in data["records"]:
             if not isinstance(rec, dict):
                 continue
@@ -53,7 +53,23 @@ def _summarize_dates_json(payload: dict[str, Any], min_coverage: float, max_rows
                     "feature_id": rec.get("feature_id"),
                 }
             )
-    elif isinstance(data.get("dates"), list):
+    elif isinstance(data.get("timeline"), list) and data["timeline"]:
+        for item in data["timeline"]:
+            if not isinstance(item, dict):
+                continue
+            cov = item.get("coverage_ratio")
+            if cov is not None and _safe_float(cov) < min_coverage:
+                continue
+            rows.append(
+                {
+                    "source": item.get("source", source),
+                    "date": str(item.get("date", "")),
+                    "coverage": None if cov is None else round(_safe_float(cov), 4),
+                    "tiles": item.get("tile_count"),
+                    "release_num": item.get("release_num"),
+                }
+            )
+    elif isinstance(data.get("dates"), list) and data["dates"]:
         for d in data["dates"]:
             if not isinstance(d, dict):
                 continue
@@ -70,7 +86,7 @@ def _summarize_dates_json(payload: dict[str, Any], min_coverage: float, max_rows
                     "release_num": d.get("release_num"),
                 }
             )
-    elif isinstance(data.get("releases"), list):
+    elif isinstance(data.get("releases"), list) and data["releases"]:
         for rel in data["releases"]:
             if not isinstance(rel, dict):
                 continue
@@ -82,7 +98,7 @@ def _summarize_dates_json(payload: dict[str, Any], min_coverage: float, max_rows
                     "release_num": rel.get("release_num"),
                 }
             )
-    elif isinstance(data.get("all_dates"), list):
+    elif isinstance(data.get("all_dates"), list) and data["all_dates"]:
         for dt in data["all_dates"]:
             rows.append({"source": source, "date": str(dt), "coverage": None})
 
@@ -249,7 +265,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
         for r in summary["rows"]:
             cov = f"{r['coverage'] * 100:.1f}%" if r.get("coverage") is not None else "n/a"
             tiles = str(r["tiles"]) if r.get("tiles") is not None else "-"
-            lines.append(f"| {r['date']} | {r['source']} | {cov} | {tiles} |")
+            src_label = f"{r['source']} (r{r['release_num']})" if r.get("release_num") is not None else str(r["source"])
+            lines.append(f"| {r['date']} | {src_label} | {cov} | {tiles} |")
         if summary["truncated"]:
             lines.append(f"\n*(showing top {len(summary['rows'])} of {summary['total_matched']} matched records)*")
         return "\n".join(lines)

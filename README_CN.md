@@ -4,86 +4,91 @@
 [![PyPI](https://img.shields.io/pypi/v/gehi)](https://pypi.org/project/gehi/)
 [![Release](https://img.shields.io/github/v/release/P-Coke/GEHi)](https://github.com/P-Coke/GEHi/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Python](https://img.shields.io/badge/python-3.9%2B%20(abi3)-blue)](pyproject.toml)
 
 **[English](README.md) | 简体中文**
 
-高性能 Rust 引擎、Agent-Native JSON CLI 与 `abi3-py39` Python SDK，用于检索与下载 **Google Earth 历史影像**（`EPSG:4326`）与 **Esri World Imagery Wayback**（`EPSG:3857`）。
+高性能、轻量化的历史卫星影像工具套件，统一支持 **Google Earth** 与 **Esri World Imagery Wayback** 历史影像的浏览、查询与下载。
 
-## 核心亮点
+本仓库包含四个核心模块：
 
-- **高速低占用**：BoringSSL HTTP/2 多出口代理池 + BBR 跨会话热启动；默认零重编码 **`jpeg-passthrough`** GeoTIFF（启用像素修改时自动降级 `deflate`）；纯 Rust 流式分块金字塔/COG；默认仅持久化元数据缓存（`--cache meta`）。
-- **双源全链路对齐**：`dates`、`catalog`、`plan`、`download`、`read_array`、`dump` 与混源 `batch` 统一支持 `--source google|wayback|all`。
-- **查片 → 挑片 → 下片**：原生多格式矢量（`.geojson`/`.shp`/`.gpkg`/`.kml`/`.kmz`/`.wkt`）自动转 WGS84，导出 `catalog.csv` 与覆盖矩阵，支持 `--spec` 声明式规则、滑动窗口批调度与毫秒级 `--resume`。
-- **云原生与 GIS 交付**：无损多时相 `--pack gpkg|mbtiles`、`--cog`/`--overviews`、内置 **STAC 1.0.0** 导出（`--stac` / `--out-stac` / `gehi.export_stac`），以及面向 QGIS/桌面 GIS 实时交互浏览的本地 **`gehi serve`** XYZ/WMTS（512px 96 DPI）瓦片与控制面服务。
-- **Agent 原生设计**：stdout 单行 JSON 信封、确定性退出码（`0/2/3/4/5/6/7/130`）、`--max-tiles 5000` 护栏及超轻量渐进式 Agent Skill。
+1. [AI Agent Skill](#1-ai-agent-skill)（`skills/gehi/`）
+2. [QGIS 插件](#2-qgis-插件)（`qgis/gehi_qgis/`）
+3. [命令行工具 CLI](#3-命令行工具-cli)（`crates/gehi-cli/`）
+4. [Python 库](#4-python-库)（`crates/gehi-py/`）
 
-## 安装
+---
 
-**Python SDK（PyPI）**——支持 Python 3.9–3.13+（Windows / Linux x86_64 & ARM64 / macOS）：
-```bash
-pip install gehi
-```
+## 1. AI Agent Skill
 
-**单文件 CLI 二进制**——前往 [GitHub Releases](https://github.com/P-Coke/GEHi/releases) 直接下载 `gehi` / `gehi.exe`。
+让 AI Agent（Claude Code、Codex、Cursor、Antigravity 等）直接完成历史日期查询、覆盖率汇总、影像下载与批量导出：
 
-**AI Agent Skill（一句话安装）**——在任意 Agent 直接输入「帮我安装这个 skill `https://github.com/P-Coke/GEHi`」，或执行：
 ```bash
 npx skills add P-Coke/GEHi -g
 python <installed-skill-dir>/scripts/ensure_gehi.py --install cli
 ```
-*（Claude Code 原生插件：`/plugin marketplace add P-Coke/GEHi` → `/plugin install gehi@gehi`；无 Node 兜底与各客户端路径见 [docs/agent-skill.md](docs/agent-skill.md)。）*
 
-## 快速开始
+- Claude Code：`/plugin marketplace add P-Coke/GEHi` → `/plugin install gehi@gehi`
+- Skill 入口与配置指南：[skills/gehi/SKILL.md](skills/gehi/SKILL.md) · [docs/agent-skill.md](docs/agent-skill.md)
+
+## 2. QGIS 插件
+
+面向 **QGIS 3.40–4.0+** 的交互式历史影像插件（`qgis/gehi_qgis/`，兼容 Qt5 / Qt6，零第三方 Python 依赖）：
+
+- 支持悬浮/停靠时间轴，支持 Google Earth、Esri Wayback 及双源聚合切换
+- 支持尺度锁定、平滑切期、当前期快照固化及 `.qgz` 工程自动重连
+- 支持画布点位瓦片识别（Identify）、历史缩略图胶片条与多层级元数据展开树
+
+将 `qgis/gehi_qgis` 复制或软链接至 QGIS 插件目录，在插件管理器中启用 **GEHi Historical Imagery** 即可使用（自动探测 `PATH` 或本地编译的 `gehi` 二进制）。
+
+## 3. 命令行工具 CLI
+
+单文件跨平台可执行程序（`gehi` / `gehi.exe`），可在 [GitHub Releases](https://github.com/P-Coke/GEHi/releases) 直接下载。
 
 ```bash
-# 1. 检查连通性、代理池、缓存与可选 GDAL
+# 检查网络连通性与本地环境
 gehi doctor
 
-# 2. 联合查询 Google Earth 与 Esri Wayback 历史日期
-gehi dates --bbox 116.385,39.900,116.400,39.915 -z 17 --source all --from 2018-01-01
+# 联合查询 Google Earth 与 Esri Wayback 可用历史日期
+gehi dates --bbox 116.385,39.900,116.400,39.915 -z 17 --source all
 
-# 3. 下载零重编码 GeoTIFF 并附带 STAC 1.0.0 元数据
-gehi download --bbox 116.385,39.900,116.400,39.915 -z 18 --date 2024-12-07 --stac -o scene.tif
+# 下载 GeoTIFF（同时支持 --cog、--pack gpkg|mbtiles、--stac 等）
+gehi download --bbox 116.385,39.900,116.400,39.915 -z 18 --date 2024-12-07 -o scene.tif
 
-# 4. 启动本地 XYZ / WMTS（512px 96 DPI）实时瓦片与控制面服务供 QGIS 接入
+# 启动本地 XYZ / WMTS 瓦片服务供桌面 GIS 接入
 gehi serve --port 8765 --no-auth
+```
+
+完整子命令与批量导出用法见 [skills/gehi/references/recipes.md](skills/gehi/references/recipes.md)。
+
+## 4. Python 库
+
+支持 Python 3.9+（Windows / Linux / macOS）：
+
+```bash
+pip install gehi
 ```
 
 ```python
 import gehi
 
 with gehi.Client() as client:
-    avail = client.query_availability((116.385, 39.900, 116.400, 39.915), zoom=17, source="all")
+    dates = client.query_availability((116.385, 39.900, 116.400, 39.915), zoom=17, source="all")
     report = client.download_geotiff(
-        (116.385, 39.900, 116.400, 39.915), zoom=18, date="2024-12-07", out_path="scene.tif", stac_json=True
+        (116.385, 39.900, 116.400, 39.915), zoom=18, date="2024-12-07", out_path="scene.tif"
     )
-    print(report["width"], report["height"], report["effective_compression"])
+    print(report["width"], report["height"], report["out_path"])
 ```
 
-## 实测性能
+支持直接读取 NumPy 数组（`read_array`）、GeoPandas / 多格式矢量查片与批量下载、点位识别（`identify_point`）及 STAC 导出。详见 [skills/gehi/references/python-api.md](skills/gehi/references/python-api.md) 与 [examples/](examples/)。
 
-Windows x86_64、单代理、`--cache meta`、0 限流 / 0 报错：
+---
 
-| 测试负载 | 耗时 / 吞吐 | 说明 |
-| :--- | :--- | :--- |
-| 2,296 张 z18 瓦片（14336×10496 px），`jpeg-passthrough` | **5.77 s**（398 tiles/s） | 输出 44.1 MiB（较 Deflate 小 6.8×），峰值 180.6 MiB RSS |
-| 100 多边形 × 3 期（`batch --pack gpkg`，冷缓存） | **11.39 s**（100/100） | 流式原子 SQLite 落盘，零临时文件残留 |
-| 批处理 `--resume`（100/100 已完成） | **85 ms**（3.1 MiB RSS） | 0 次 HTTP 请求，幂等跳过 |
-| Esri Wayback `dates`（并行 Skip-Chain） | **3.44 s**（14 个版本） | 较串行扫描提速约 7–8× |
+## 更多文档
 
-## 按需文档导航
+- [常见问题与退出码说明](skills/gehi/references/troubleshooting.md)
+- [从源码编译](docs/development.md)
+- [更新日志](CHANGELOG.md)
 
-| 主题 | 文档入口 |
-| :--- | :--- |
-| CLI 全命令、全局参数、`--spec` 与 `--proxy-file` | [skills/gehi/references/recipes.md](skills/gehi/references/recipes.md) |
-| Python SDK（三层 API、NumPy、GeoDataFrame、STAC） | [skills/gehi/references/python-api.md](skills/gehi/references/python-api.md) |
-| 退出码、`gehi doctor` 排错、多代理池与断点续传 | [skills/gehi/references/troubleshooting.md](skills/gehi/references/troubleshooting.md) |
-| AI Agent Skill 安装协议、工作流与架构 | [docs/agent-skill.md](docs/agent-skill.md) · [skills/gehi/SKILL.md](skills/gehi/SKILL.md) |
-| 可运行 Python 示例脚本 | [examples/quick_download.py](examples/quick_download.py) · [examples/batch_catalog_pipeline.py](examples/batch_catalog_pipeline.py) |
-| 源码编译与 Workspace 架构 | [docs/development.md](docs/development.md) |
-| 版本更新日志 | [CHANGELOG.md](CHANGELOG.md) |
+## 许可与声明
 
-## 致谢与许可
-
-受 [GEHistoricalImagery](https://github.com/Mbucari/GEHistoricalImagery) 等开源研究启发；本项目仅面向学术研究、教育与合规遥感分析，影像版权归各自原始提供商所有。基于 [MIT License](LICENSE) 开源。
+本项目仅面向学术研究、教育与合规遥感分析，影像版权归各自原始提供商所有。基于 [MIT License](LICENSE) 开源。
