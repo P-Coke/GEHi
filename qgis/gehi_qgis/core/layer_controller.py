@@ -78,6 +78,10 @@ def _common_tile_query(spec: LayerSpec, token: str | None) -> list[tuple[str, st
         pairs.append(("lock_zoom", str(spec.lock_zoom)))
     if spec.zoom_offset != 0:
         pairs.append(("zoom_offset", str(spec.zoom_offset)))
+    if spec.provider_inc.strip():
+        pairs.append(("provider_inc", spec.provider_inc.strip()))
+    if spec.provider_exc.strip():
+        pairs.append(("provider_exc", spec.provider_exc.strip()))
     if token:
         pairs.append(("token", token))
     return pairs
@@ -584,6 +588,32 @@ class LayerController(QObject):
         if date_selector:
             self._state.set_date(date_selector, display_date, item_source=item_source)
         self.ensure_active_layer()
+
+    def create_comparison_layer(self, spec: LayerSpec) -> Any | None:
+        """Creates a standalone `QgsRasterLayer` for A/B Swipe rendering (not added to layer tree)."""
+        server = self._state.server_info
+        if server is None or QgsRasterLayer is None:
+            return None
+        uri = build_layer_uri(server, spec)
+        layer = QgsRasterLayer(uri, format_layer_name(spec), "wms")
+        if not layer.isValid():
+            return None
+        return layer
+
+    def load_exported_output(self, out_path: str) -> Any | None:
+        """Loads an exported GeoTIFF, GeoPackage, or MBTiles raster into the active QGIS project."""
+        if not out_path or QgsRasterLayer is None or QgsProject is None:
+            return None
+        from pathlib import Path
+
+        path_obj = Path(out_path)
+        if not path_obj.is_file():
+            return None
+        layer = QgsRasterLayer(str(path_obj), path_obj.stem, "gdal")
+        if not layer.isValid():
+            return None
+        QgsProject.instance().addMapLayer(layer, True)
+        return layer
 
     def _on_layer_will_be_removed(self, layer_id: str) -> None:
         if layer_id == self._active_layer_id:

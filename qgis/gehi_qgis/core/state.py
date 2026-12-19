@@ -88,6 +88,8 @@ class LayerSpec:
     zoom_offset: int = 0
     default_fallback: bool = True
     quality: int = 88
+    provider_inc: str = ""
+    provider_exc: str = ""
     is_snapshot: bool = False
     display_date: str = ""
 
@@ -104,6 +106,8 @@ class LayerSpec:
                 "zoom_offset": self.zoom_offset,
                 "default_fallback": self.default_fallback,
                 "quality": self.quality,
+                "provider_inc": self.provider_inc,
+                "provider_exc": self.provider_exc,
                 "is_snapshot": self.is_snapshot,
                 "display_date": self.display_date,
             },
@@ -138,6 +142,8 @@ class LayerSpec:
             zoom_offset=max(-4, min(2, int(data.get("zoom_offset", 0)))),
             default_fallback=bool(data.get("default_fallback", True)),
             quality=max(40, min(100, int(data.get("quality", 88)))),
+            provider_inc=str(data.get("provider_inc", "") or ""),
+            provider_exc=str(data.get("provider_exc", "") or ""),
             is_snapshot=bool(data.get("is_snapshot", False)),
             display_date=str(data.get("display_date", "")),
         )
@@ -410,6 +416,7 @@ class PluginState(QObject):
     datesNoticeChanged = pyqtSignal(str)
     zoomLockChanged = pyqtSignal(object, bool, int)  # (locked_zoom, suspended, canvas_zoom)
     renderModeChanged = pyqtSignal(str)
+    imagerySettingsChanged = pyqtSignal()
     hudVisibilityChanged = pyqtSignal(bool)
     serverStatusChanged = pyqtSignal(str, str)  # (status: stopped|starting|running|error, detail)
     throttleWarningChanged = pyqtSignal(int)
@@ -431,10 +438,28 @@ class PluginState(QObject):
         self._canvas_zoom: int = 12
         self._canvas_center_lat: float = 0.0
         self._render_mode: str = saved_mode if saved_mode in VALID_RENDER_MODES else "wmts512"
-        self._policy: str = "on_or_before"
-        self._fallback: int = 6
-        self._default_fallback: bool = True
-        self._quality: int = 88
+        saved_policy = str(settings.value("gehi/settings/policy", "on_or_before") or "on_or_before")
+        if saved_policy not in ("on_or_before", "exact", "closest", "on_or_after"):
+            saved_policy = "on_or_before"
+        self._policy: str = saved_policy
+        try:
+            saved_fb = int(settings.value("gehi/settings/fallback", 6))
+        except (TypeError, ValueError):
+            saved_fb = 6
+        self._fallback: int = max(0, min(8, saved_fb))
+        raw_df = settings.value("gehi/settings/default_fallback", True)
+        self._default_fallback: bool = (
+            raw_df.lower() not in ("false", "0", "no")
+            if isinstance(raw_df, str)
+            else bool(raw_df)
+        )
+        try:
+            saved_q = int(settings.value("gehi/settings/quality", 88))
+        except (TypeError, ValueError):
+            saved_q = 88
+        self._quality: int = max(40, min(100, saved_q))
+        self._provider_inc: str = str(settings.value("gehi/settings/provider_inc", "") or "").strip()
+        self._provider_exc: str = str(settings.value("gehi/settings/provider_exc", "") or "").strip()
         self._hud_visible: bool = False
         self._server_info: ServerInfo | None = None
         self._server_status: str = "stopped"
@@ -517,6 +542,14 @@ class PluginState(QObject):
         return self._quality
 
     @property
+    def provider_inc(self) -> str:
+        return self._provider_inc
+
+    @property
+    def provider_exc(self) -> str:
+        return self._provider_exc
+
+    @property
     def hud_visible(self) -> bool:
         return self._hud_visible
 
@@ -548,6 +581,8 @@ class PluginState(QObject):
             zoom_offset=0,
             default_fallback=self._default_fallback,
             quality=self._quality,
+            provider_inc=self._provider_inc,
+            provider_exc=self._provider_exc,
             is_snapshot=is_snapshot,
             display_date=self._display_date,
         )
@@ -690,6 +725,58 @@ class PluginState(QObject):
         self._render_mode = mode
         QSettings().setValue("gehi/render_mode", mode)
         self.renderModeChanged.emit(mode)
+
+    def update_imagery_settings(
+        self,
+        *,
+        policy: str | None = None,
+        fallback: int | None = None,
+        default_fallback: bool | None = None,
+        provider_inc: str | None = None,
+        provider_exc: str | None = None,
+        quality: int | None = None,
+    ) -> bool:
+        """Updates imagery matching/filter preferences, persists to QSettings, and emits signal."""
+        changed = False
+        settings = QSettings()
+        if policy is not None and policy in ("on_or_before", "exact", "closest", "on_or_after"):
+            if policy != self._policy:
+                self._policy = policy
+                settings.setValue("gehi/settings/policy", policy)
+                changed = True
+        if fallback is not None:
+            clamped_fb = max(0, min(8, int(fallback)))
+            if clamped_fb != self._fallback:
+                self._fallback = clamped_fb
+                settings.setValue("gehi/settings/fallback", clamped_fb)
+                changed = True
+        if default_fallback is not None:
+            flag = bool(default_fallback)
+            if flag != self._default_fallback:
+                self._default_fallback = flag
+                settings.setValue("gehi/settings/default_fallback", flag)
+                changed = True
+        if provider_inc is not None:
+            cleaned_inc = provider_inc.strip()
+            if cleaned_inc != self._provider_inc:
+                self._provider_inc = cleaned_inc
+                settings.setValue("gehi/settings/provider_inc", cleaned_inc)
+                changed = True
+        if provider_exc is not None:
+            cleaned_exc = provider_exc.strip()
+            if cleaned_exc != self._provider_exc:
+                self._provider_exc = cleaned_exc
+                settings.setValue("gehi/settings/provider_exc", cleaned_exc)
+                changed = True
+        if quality is not None:
+            clamped_q = max(40, min(100, int(quality)))
+            if clamped_q != self._quality:
+                self._quality = clamped_q
+                settings.setValue("gehi/settings/quality", clamped_q)
+                changed = True
+        if changed:
+            self.imagerySettingsChanged.emit()
+        return changed
 
     def set_hud_visible(self, visible: bool) -> None:
         if self._hud_visible != visible:

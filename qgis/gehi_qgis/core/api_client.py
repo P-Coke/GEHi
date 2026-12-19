@@ -33,6 +33,8 @@ class GehiApiClient(QObject):
     hoverIdentifyReady = pyqtSignal(int, object)  # (generation, IdentifyResult)
     filmstripTileReady = pyqtSignal(int, str, bytes)  # (generation, date_selector, img_bytes)
     filmstripTileFailed = pyqtSignal(int, str)  # (generation, date_selector)
+    qaGridReady = pyqtSignal(int, dict)  # (generation, qa_payload)
+    qaGridFailed = pyqtSignal(int, str)
     metricsReady = pyqtSignal(dict)
 
     def __init__(self, parent: QObject | None = None) -> None:
@@ -303,6 +305,8 @@ class GehiApiClient(QObject):
         fallback: int = 6,
         lock_zoom: int | None = None,
         default_fallback: bool = True,
+        provider_inc: str = "",
+        provider_exc: str = "",
         hover: bool = False,
     ) -> int:
         """Queries `GET /api/identify` for tile metadata at `(lon, lat)`."""
@@ -322,6 +326,10 @@ class GehiApiClient(QObject):
         }
         if lock_zoom is not None:
             params["lock_zoom"] = int(lock_zoom)
+        if provider_inc.strip():
+            params["provider_inc"] = provider_inc.strip()
+        if provider_exc.strip():
+            params["provider_exc"] = provider_exc.strip()
 
         req = self._make_request("/api/identify", params)
         if req is None:
@@ -469,3 +477,66 @@ class GehiApiClient(QObject):
                 self.metricsReady.emit(payload)
         except Exception:
             pass
+
+    def fetch_qa_grid(
+        self,
+        bbox_wgs84: tuple[float, float, float, float],
+        zoom: int,
+        source: str,
+        date: str,
+        *,
+        policy: str = "on_or_before",
+        fallback: int = 6,
+        lock_zoom: int | None = None,
+        default_fallback: bool = True,
+        provider_inc: str = "",
+        provider_exc: str = "",
+    ) -> int:
+        """Queries `GET /api/qa-grid` for viewport per-tile provenance polygons."""
+        gen = self._next_gen("qa_grid")
+        self._abort_slot("qa_grid")
+        west, south, east, north = bbox_wgs84
+        params: dict[str, Any] = {
+            "bbox": f"{west:.6f},{south:.6f},{east:.6f},{north:.6f}",
+            "z": max(0, min(21, int(zoom))),
+            "source": source,
+            "date": date or "latest",
+            "policy": policy,
+            "fallback": max(0, min(8, int(fallback))),
+            "default_fallback": "true" if default_fallback else "false",
+        }
+        if lock_zoom is not None:
+            params["lock_zoom"] = int(lock_zoom)
+        if provider_inc.strip():
+            params["provider_inc"] = provider_inc.strip()
+        if provider_exc.strip():
+            params["provider_exc"] = provider_exc.strip()
+        req = self._make_request("/api/qa-grid", params)
+        if req is None:
+            return gen
+        reply = self._nam.get(req)
+        self._slots["qa_grid"] = reply
+        reply.finished.connect(lambda r=reply, g=gen: self._on_qa_grid_finished(r, g))
+        return gen
+
+    def _on_qa_grid_finished(self, reply: QNetworkReply, gen: int) -> None:
+        if self._slots.get("qa_grid") is reply:
+            self._slots.pop("qa_grid", None)
+        err = reply.error()
+        raw = bytes(reply.readAll())
+        err_str = reply.errorString()
+        reply.deleteLater()
+
+        if gen != self._gens.get("qa_grid", 0) or err == NetworkError.OperationCanceledError:
+            return
+        if err != NetworkError.NoError:
+            self.qaGridFailed.emit(gen, err_str)
+            return
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+            if isinstance(payload, dict):
+                self.qaGridReady.emit(gen, payload)
+            else:
+                self.qaGridFailed.emit(gen, "Invalid QA grid payload")
+        except Exception as exc:
+            self.qaGridFailed.emit(gen, str(exc))

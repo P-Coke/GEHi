@@ -1032,5 +1032,430 @@ class TestHudDockLifecycleAndLiveServer(unittest.TestCase):
             self.assertFalse(mgr.is_running)
 
 
+class TestPhase2BFeatures(unittest.TestCase):
+    """Covers Phase 2B-1 (Swipe, Timelapse, QA Grid, Settings) & 2B-2 (Export, Processing, Downloader, Packager)."""
+
+    def test_swipe_helpers_and_qa_memory_layer(self) -> None:
+        from gehi_qgis.core.qa_layer import (
+            build_qa_memory_layer,
+            classify_qa_properties,
+            find_qa_layers,
+            remove_qa_layers,
+            summarize_qa_payload,
+        )
+        from gehi_qgis.tools.swipe_tool import compute_swipe_clip_rect, format_swipe_badge
+        from qgis.core import QgsProject
+
+        self.assertEqual(compute_swipe_clip_rect(1000, 600, 0.5, "vertical"), (0, 0, 500, 600))
+        self.assertEqual(compute_swipe_clip_rect(1000, 600, 0.25, "horizontal"), (0, 0, 1000, 150))
+        self.assertEqual(compute_swipe_clip_rect(100, 100, 1.5, "vertical"), (0, 0, 100, 100))
+        self.assertEqual(compute_swipe_clip_rect(100, 100, -0.5, "horizontal"), (0, 0, 100, 0))
+        self.assertIn("2024-06-01", format_swipe_badge("A", "Google Historical", "2024-06-01"))
+
+        self.assertEqual(classify_qa_properties({"found": False}), "missing")
+        self.assertEqual(classify_qa_properties({"found": True, "is_default_layer": True}), "default_layer")
+        self.assertEqual(
+            classify_qa_properties({"found": True, "is_fallback": True, "fallback_depth": 1}),
+            "zoom_fallback",
+        )
+        self.assertEqual(
+            classify_qa_properties({"found": True, "date_diff_days": -15}),
+            "date_shifted",
+        )
+        self.assertEqual(
+            classify_qa_properties({"found": True, "date_diff_days": 0}),
+            "exact",
+        )
+
+        qa_payload = {
+            "ok": True,
+            "qa_grid": {
+                "source": "google",
+                "requested_zoom": 17,
+                "effective_zoom": 17,
+                "target_date": "2024-06-01",
+                "total_tiles": 2,
+                "unique_dates": ["2024-06-01", "2023-10-01"],
+                "geojson": {
+                    "type": "FeatureCollection",
+                    "features": [
+                        {
+                            "type": "Feature",
+                            "geometry": {
+                                "type": "Polygon",
+                                "coordinates": [
+                                    [
+                                        [116.38, 39.90],
+                                        [116.39, 39.90],
+                                        [116.39, 39.91],
+                                        [116.38, 39.91],
+                                        [116.38, 39.90],
+                                    ]
+                                ],
+                            },
+                            "properties": {
+                                "found": True,
+                                "tile_path": "30123",
+                                "got_level": 17,
+                                "is_fallback": False,
+                                "fallback_depth": 0,
+                                "is_default_layer": False,
+                                "actual_date": "2024-06-01",
+                                "date_diff_days": 0,
+                                "copyright": "Maxar",
+                            },
+                        },
+                        {
+                            "type": "Feature",
+                            "geometry": {
+                                "type": "Polygon",
+                                "coordinates": [
+                                    [
+                                        [116.39, 39.90],
+                                        [116.40, 39.90],
+                                        [116.40, 39.91],
+                                        [116.39, 39.91],
+                                        [116.39, 39.90],
+                                    ]
+                                ],
+                            },
+                            "properties": {
+                                "found": True,
+                                "tile_path": "30124",
+                                "got_level": 16,
+                                "is_fallback": True,
+                                "fallback_depth": 1,
+                                "is_default_layer": False,
+                                "actual_date": "2023-10-01",
+                                "date_diff_days": -244,
+                                "copyright": "Airbus",
+                            },
+                        },
+                    ],
+                },
+            },
+        }
+        summary = summarize_qa_payload(qa_payload)
+        self.assertEqual(summary["total_tiles"], 2)
+        self.assertEqual(summary["counts"]["exact"], 1)
+        self.assertEqual(summary["counts"]["zoom_fallback"], 1)
+
+        remove_qa_layers()
+        layer = build_qa_memory_layer(qa_payload)
+        self.assertIsNotNone(layer)
+        assert layer is not None
+        self.assertTrue(layer.isValid())
+        self.assertEqual(layer.featureCount(), 2)
+        QgsProject.instance().addMapLayer(layer, False)
+        self.assertEqual(len(find_qa_layers()), 1)
+        self.assertEqual(remove_qa_layers(), 1)
+        self.assertEqual(len(find_qa_layers()), 0)
+
+    def test_timelapse_render_gated_playback_and_imagery_settings(self) -> None:
+        from gehi_qgis.core.layer_controller import build_wmts_layer_uri
+        from gehi_qgis.core.state import DateEntry, PluginState, ServerInfo
+        from gehi_qgis.ui.timeline_hud import TimelineHud
+        from qgis.gui import QgsMapCanvas
+        from qgis.PyQt.QtCore import QSettings
+
+        qs = QSettings()
+        setting_keys = (
+            "gehi/settings/policy",
+            "gehi/settings/fallback",
+            "gehi/settings/default_fallback",
+            "gehi/settings/provider_inc",
+            "gehi/settings/provider_exc",
+            "gehi/settings/quality",
+            "gehi/timelapse_interval_ms",
+        )
+        saved_vals = {k: qs.value(k, None) for k in setting_keys}
+        for k in setting_keys:
+            qs.remove(k)
+        try:
+            state = PluginState()
+            changed = state.update_imagery_settings(
+                policy="exact",
+                fallback=2,
+                default_fallback=False,
+                provider_inc="Maxar|Airbus",
+                provider_exc="Landsat",
+                quality=92,
+            )
+            self.assertTrue(changed)
+            spec = state.current_layer_spec()
+            self.assertEqual(spec.policy, "exact")
+            self.assertEqual(spec.fallback, 2)
+            self.assertFalse(spec.default_fallback)
+            self.assertEqual(spec.provider_inc, "Maxar|Airbus")
+            self.assertEqual(spec.provider_exc, "Landsat")
+            self.assertEqual(spec.quality, 92)
+
+            srv = ServerInfo("http://127.0.0.1:9999", "127.0.0.1", 9999, "tok", 1, "1.1.0", 1)
+            uri = build_wmts_layer_uri(srv, spec)
+            self.assertIn("provider_inc", uri)
+            self.assertIn("provider_exc", uri)
+            self.assertIn("policy%3Dexact", uri)
+
+            canvas = QgsMapCanvas()
+            canvas.resize(1280, 720)
+            hud = TimelineHud(state, canvas, parent=canvas.viewport())
+            state.set_dates(
+                [
+                    DateEntry("2020-06-01", "google", 1.0),
+                    DateEntry("2022-06-01", "google", 1.0),
+                    DateEntry("2024-06-01", "google", 1.0),
+                ]
+            )
+            state.set_date("2020-06-01", "2020-06-01", item_source="google")
+            hud.set_timelapse_interval_ms(800)
+            self.assertEqual(hud.playback_interval_ms(), 800)
+            hud.set_playing(True)
+            self.assertTrue(hud.is_playing())
+            hud._on_timelapse_tick()
+            self.assertEqual(state.date, "2022-06-01")
+            self.assertTrue(hud._waiting_for_render)
+            hud.notify_frame_rendered()
+            self.assertFalse(hud._waiting_for_render)
+            hud.set_playing(False)
+            self.assertFalse(hud.is_playing())
+            hud.cleanup()
+            hud.deleteLater()
+            canvas.deleteLater()
+        finally:
+            for k, v in saved_vals.items():
+                if v is None:
+                    qs.remove(k)
+                else:
+                    qs.setValue(k, v)
+
+    def test_binary_downloader_settings_and_export_dialogs(self) -> None:
+        import tempfile
+        import zipfile
+
+        from gehi_qgis.core.binary_downloader import (
+            BinaryDownloadDialog,
+            detect_platform_asset,
+            parse_sha256sums,
+            resolve_release_urls,
+            safe_extract_binary,
+        )
+        from gehi_qgis.core.state import PluginState, ServerInfo
+        from gehi_qgis.ui.export_dialog import (
+            ExportDialog,
+            build_download_payload,
+            build_plan_payload,
+            format_bytes_human,
+        )
+        from gehi_qgis.ui.settings_dialog import (
+            SettingsDialog,
+            build_server_config_payload,
+            parse_proxy_lines,
+            summarize_metrics,
+        )
+
+        os_name, arch, asset_name, bin_name = detect_platform_asset()
+        self.assertTrue(bool(os_name and arch and bin_name))
+        if asset_name:
+            cs_url, bin_url = resolve_release_urls(asset_name)
+            self.assertIn("SHA256SUMS.txt", cs_url)
+            self.assertIn(asset_name, bin_url)
+            m_cs, m_bin = resolve_release_urls(
+                asset_name, mirror_base_url="https://mirror.example.com/gehi/"
+            )
+            self.assertEqual(m_cs, "https://mirror.example.com/gehi/SHA256SUMS.txt")
+            self.assertEqual(m_bin, f"https://mirror.example.com/gehi/{asset_name}")
+
+        sums = parse_sha256sums(f"{'a' * 64}  *gehi-x86_64-pc-windows-msvc.zip\n")
+        self.assertEqual(sums["gehi-x86_64-pc-windows-msvc.zip"], "a" * 64)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            good_zip = tmp_path / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("bin/gehi.exe", b"MZ-TEST")
+            out_bin = safe_extract_binary(good_zip, "gehi.exe", tmp_path / "out" / "gehi.exe")
+            self.assertEqual(out_bin.read_bytes(), b"MZ-TEST")
+
+            evil_zip = tmp_path / "evil.zip"
+            with zipfile.ZipFile(evil_zip, "w") as zf:
+                zf.writestr("../escape/gehi.exe", b"EVIL")
+            with self.assertRaises(ValueError):
+                safe_extract_binary(evil_zip, "gehi.exe", tmp_path / "out2" / "gehi.exe")
+
+        self.assertEqual(parse_proxy_lines("http://127.0.0.1:7890\n# comment\n\nsocks5://127.0.0.1:7891"), [
+            "http://127.0.0.1:7890",
+            "socks5://127.0.0.1:7891",
+        ])
+        cfg_direct = build_server_config_payload(
+            proxy_mode="direct",
+            custom_proxies_text="http://ignored:1234",
+            include_direct=False,
+            connections=2,
+            cache_mode="full",
+            cache_dir="",
+            max_cache_gb=2.0,
+        )
+        self.assertTrue(cfg_direct["no_proxy"])
+        self.assertNotIn("proxies", cfg_direct)
+
+        cfg_custom = build_server_config_payload(
+            proxy_mode="custom",
+            custom_proxies_text="http://127.0.0.1:10808",
+            include_direct=True,
+            connections=4,
+            cache_mode="meta",
+            cache_dir="",
+            max_cache_gb=4.0,
+        )
+        self.assertFalse(cfg_custom["no_proxy"])
+        self.assertEqual(cfg_custom["proxies"], ["http://127.0.0.1:10808"])
+        self.assertTrue(cfg_custom["include_direct"])
+
+        metrics_summary = summarize_metrics(
+            {
+                "l1_rendered_hits": 40,
+                "l1_rendered_misses": 10,
+                "engine": {"egress": [{"window": 96, "throttle_events": 1, "network_error_events": 2}]},
+            }
+        )
+        self.assertIn("40", metrics_summary["l1_hits_misses"])
+        self.assertIn("96", metrics_summary["aimd_window"])
+
+        self.assertIn("MiB", format_bytes_human(5 * 1024 * 1024))
+        plan_p = build_plan_payload(
+            bbox="116.38,39.90,116.40,39.92",
+            zoom=17,
+            source="google",
+            date="2024-06-01",
+            match_policy="on_or_before",
+            fallback_levels=2,
+            compression="jpeg_passthrough",
+        )
+        self.assertEqual(plan_p["zoom"], 17)
+        dl_p = build_download_payload(
+            bbox="116.38,39.90,116.40,39.92",
+            zoom=17,
+            out_path="C:/tmp/out.tif",
+            source="google",
+            date="2024-06-01",
+            match_policy="on_or_before",
+            fallback_levels=2,
+            pack="tif",
+            compression="jpeg_passthrough",
+            overviews=True,
+            cog=True,
+            stac_json=True,
+            provenance_json=True,
+            overwrite=True,
+        )
+        self.assertTrue(dl_p["cog"])
+        self.assertTrue(dl_p["stac_json"])
+
+        # Instantiate dialogs headlessly in PyQGIS
+        state = PluginState()
+        srv = ServerInfo("http://127.0.0.1:9999", "127.0.0.1", 9999, "tok", 1, "1.1.0", 1234)
+        dl_dlg = BinaryDownloadDialog()
+        st_dlg = SettingsDialog(state, srv)
+        ex_dlg = ExportDialog(None, state, srv)
+        dl_dlg.deleteLater()
+        st_dlg.deleteLater()
+        ex_dlg.deleteLater()
+
+    def test_processing_provider_algorithms_and_packager(self) -> None:
+        import importlib.util
+        import tempfile
+        import zipfile
+
+        from gehi_qgis.core.state import ServerInfo
+        from gehi_qgis.processing.http_client import (
+            build_batch_tasks_for_features,
+            write_catalog_csv,
+            write_coverage_matrix_csv,
+        )
+        from gehi_qgis.processing.provider import GehiProcessingProvider
+
+        srv = ServerInfo("http://127.0.0.1:9999", "127.0.0.1", 9999, "tok", 1, "1.1.0", 1)
+        provider = GehiProcessingProvider(lambda: srv)
+        provider.loadAlgorithms()
+        alg_names = sorted(a.name() for a in provider.algorithms())
+        self.assertEqual(alg_names, ["batch", "catalog", "download", "qa_grid"])
+        self.assertEqual(provider.id(), "gehi")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            records = [
+                {
+                    "feature_id": "p1",
+                    "source": "google",
+                    "date": "2024-06-01",
+                    "year": 2024,
+                    "month": 6,
+                    "provider_id": 1,
+                    "provider_name": "Maxar",
+                    "coverage_ratio": 0.95,
+                    "exact_tiles": 9,
+                    "total_tiles": 10,
+                    "zoom": 17,
+                    "select": 1,
+                }
+            ]
+            csv_path = tmp_path / "catalog.csv"
+            mat_path = tmp_path / "matrix.csv"
+            self.assertEqual(write_catalog_csv(records, str(csv_path)), 1)
+            self.assertEqual(write_coverage_matrix_csv(records, str(mat_path)), 1)
+            self.assertIn("Maxar", csv_path.read_text(encoding="utf-8"))
+            self.assertIn("2024-06-01", mat_path.read_text(encoding="utf-8"))
+
+            tasks = build_batch_tasks_for_features(
+                [
+                    {
+                        "id": "plot_1",
+                        "properties": {},
+                        "geometry": {
+                            "type": "Polygon",
+                            "coordinates": [[[116.38, 39.90], [116.39, 39.90], [116.39, 39.91], [116.38, 39.90]]],
+                        },
+                    }
+                ],
+                zoom=17,
+                source="google",
+                dates=["2020-06-01", "2024-06-01"],
+                out_dir=str(tmp_path / "out"),
+                match_policy="on_or_before",
+                fallback_levels=0,
+                compression="jpeg_passthrough",
+                overwrite=True,
+            )
+            self.assertEqual(len(tasks), 2)
+            self.assertTrue(tasks[0]["out_path"].endswith(".tif"))
+
+            # Verify scripts/package_qgis_plugin.py end-to-end
+            pkg_script = REPO_ROOT / "scripts" / "package_qgis_plugin.py"
+            spec = importlib.util.spec_from_file_location("package_qgis_plugin", pkg_script)
+            assert spec is not None and spec.loader is not None
+            pkg_mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(pkg_mod)
+
+            meta = pkg_mod.parse_metadata_txt(PLUGIN_DIR / "metadata.txt")
+            self.assertEqual(meta["supportsQt6"], "True")
+            zip_path, sha = pkg_mod.package_plugin_zip(PLUGIN_DIR, tmp_path / "dist")
+            self.assertTrue(zip_path.is_file())
+            self.assertEqual(len(sha), 64)
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                names = zf.namelist()
+                self.assertIn("gehi_qgis/metadata.txt", names)
+                self.assertIn("gehi_qgis/processing/provider.py", names)
+                self.assertFalse(any("__pycache__" in n or n.endswith(".pyc") for n in names))
+            xml_path = pkg_mod.generate_plugins_xml(
+                meta,
+                zip_path.name,
+                "https://github.com/P-Coke/GEHi/releases/latest/download",
+                tmp_path / "dist" / "plugins.xml",
+            )
+            xml_text = xml_path.read_text(encoding="utf-8")
+            self.assertIn("<pyqgis_plugin", xml_text)
+            self.assertIn(zip_path.name, xml_text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

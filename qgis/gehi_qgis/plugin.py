@@ -6,7 +6,7 @@ from typing import Any
 
 from qgis.PyQt.QtCore import QObject, QTimer
 from qgis.PyQt.QtGui import QKeySequence
-from qgis.PyQt.QtWidgets import QFileDialog, QHBoxLayout, QToolBar, QWidget
+from qgis.PyQt.QtWidgets import QFileDialog, QHBoxLayout, QMessageBox, QToolBar, QWidget
 
 from .compat import (
     DockWidgetArea,
@@ -17,22 +17,29 @@ from .compat import (
     make_size_policy,
 )
 from .core.api_client import GehiApiClient
-from .core.layer_controller import LayerController
+from .core.binary_downloader import BinaryDownloadDialog
+from .core.layer_controller import LayerController, source_display_label
+from .core.qa_layer import build_qa_memory_layer, find_qa_layers, remove_qa_layers
 from .core.server_manager import (
     ServerManager,
     get_configured_binary_path,
     set_configured_binary_path,
 )
-from .core.state import IdentifyResult, PluginState, PointDatesResult, ServerInfo
+from .core.state import IdentifyResult, LayerSpec, PluginState, PointDatesResult, ServerInfo
 from .i18n import set_language_mode, tr
+from .processing.provider import GehiProcessingProvider
 from .tools.identify_tool import TileIdentifyTool
+from .tools.swipe_tool import SwipeController, format_swipe_badge
+from .ui.export_dialog import ExportDialog
 from .ui.identify_dock import IdentifyDock
+from .ui.settings_dialog import SettingsDialog
 from .ui.timeline_hud import TimelineHud
 
 try:
-    from qgis.core import Qgis, QgsProject
+    from qgis.core import Qgis, QgsApplication, QgsProject
 except Exception:  # pragma: no cover
     Qgis = None  # type: ignore[assignment]
+    QgsApplication = None  # type: ignore[assignment]
     QgsProject = None  # type: ignore[assignment]
 
 _METRICS_POLL_MS = 10_000
@@ -55,15 +62,24 @@ class GehiPlugin(QObject):
         self._dock_widget_action: Any | None = None
         self.identify_tool: TileIdentifyTool | None = None
         self.identify_dock: IdentifyDock | None = None
+        self.swipe_controller: SwipeController | None = None
+        self._swipe_layer_b: Any | None = None
+        self._swipe_spec_b: LayerSpec | None = None
+        self.processing_provider: GehiProcessingProvider | None = None
+        self._settings_dialog: SettingsDialog | None = None
+        self._export_dialog: ExportDialog | None = None
 
         self._toolbar: QToolBar | None = None
         self._action_toggle_hud: Any | None = None
         self._action_identify: Any | None = None
+        self._action_export: Any | None = None
+        self._action_settings: Any | None = None
         self._action_stop_remove: Any | None = None
         self._menu_name: str = tr("GEHi")
 
         self._pending_show_hud: bool = False
         self._pending_activate_identify: bool = False
+        self._pending_open_export: bool = False
         self._pending_project_reconnect: bool = False
         self._last_identify_click: tuple[float, float, int] | None = None
         self._last_identify_result: IdentifyResult | None = None
@@ -79,6 +95,18 @@ class GehiPlugin(QObject):
         """
         self.layers = LayerController(self.iface, self.state, self.api, self)
         self.identify_tool = TileIdentifyTool(self.iface, self.state, self.layers)
+        canvas = self.iface.mapCanvas()
+        if canvas is not None:
+            self.swipe_controller = SwipeController(canvas, self)
+            self.swipe_controller.activeChanged.connect(self._on_swipe_active_changed)
+            canvas.renderComplete.connect(self._on_canvas_render_complete_for_timelapse)
+
+        # Register QGIS Processing provider (4 algorithms)
+        if QgsApplication is not None and hasattr(QgsApplication, "processingRegistry"):
+            registry = QgsApplication.processingRegistry()
+            if registry is not None:
+                self.processing_provider = GehiProcessingProvider(lambda: self.server.server_info)
+                registry.addProvider(self.processing_provider)
 
         # Toolbar: strictly 2 icon-only buttons
         self._toolbar = self.iface.addToolBar("GEHi")
@@ -108,6 +136,20 @@ class GehiPlugin(QObject):
         self._toolbar.addAction(self._action_identify)
 
         # Menu entries under Web -> GEHi
+        self._action_export = QAction(
+            load_icon("gehi_export.svg", ("mActionFileSaveAs.svg",)),
+            tr("Quick export imagery..."),
+            self.iface.mainWindow(),
+        )
+        self._action_export.triggered.connect(self._open_export_dialog)
+
+        self._action_settings = QAction(
+            load_icon("gehi_menu.svg", ("mActionOptions.svg",)),
+            tr("Settings and diagnostics..."),
+            self.iface.mainWindow(),
+        )
+        self._action_settings.triggered.connect(self._open_settings_dialog)
+
         self._action_stop_remove = QAction(
             tr("Remove GEHi layer and stop service"),
             self.iface.mainWindow(),
@@ -116,6 +158,8 @@ class GehiPlugin(QObject):
 
         self.iface.addPluginToWebMenu(self._menu_name, self._action_toggle_hud)
         self.iface.addPluginToWebMenu(self._menu_name, self._action_identify)
+        self.iface.addPluginToWebMenu(self._menu_name, self._action_export)
+        self.iface.addPluginToWebMenu(self._menu_name, self._action_settings)
         self.iface.addPluginToWebMenu(self._menu_name, self._action_stop_remove)
 
         # Wire signals
@@ -135,12 +179,15 @@ class GehiPlugin(QObject):
         self.api.hoverIdentifyReady.connect(self._on_hover_identify_ready)
         self.api.filmstripTileReady.connect(self._on_filmstrip_tile_ready)
         self.api.filmstripTileFailed.connect(self._on_filmstrip_tile_failed)
+        self.api.qaGridReady.connect(self._on_qa_grid_ready)
+        self.api.qaGridFailed.connect(self._on_qa_grid_failed)
         self.api.metricsReady.connect(self._on_metrics_ready)
 
         self.state.sourceChanged.connect(self._on_source_or_date_changed)
         self.state.dateChanged.connect(self._on_date_changed)
         self.state.zoomLockChanged.connect(self._on_zoom_lock_changed)
         self.state.renderModeChanged.connect(self._on_render_mode_changed)
+        self.state.imagerySettingsChanged.connect(self._on_imagery_settings_changed)
 
         self.identify_tool.pointClicked.connect(self._on_identify_point_clicked)
         self.identify_tool.pointHovered.connect(self._on_identify_point_hovered)
@@ -168,6 +215,40 @@ class GehiPlugin(QObject):
                 canvas.unsetMapTool(self.identify_tool)
             self.identify_tool.cleanup()
             self.identify_tool = None
+
+        canvas = self.iface.mapCanvas()
+        if canvas is not None:
+            try:
+                canvas.renderComplete.disconnect(self._on_canvas_render_complete_for_timelapse)
+            except Exception:
+                pass
+
+        if self.swipe_controller is not None:
+            self.swipe_controller.cleanup()
+            self.swipe_controller = None
+        self._swipe_layer_b = None
+        self._swipe_spec_b = None
+
+        if self.processing_provider is not None and QgsApplication is not None:
+            registry = QgsApplication.processingRegistry()
+            if registry is not None:
+                try:
+                    registry.removeProvider(self.processing_provider)
+                except Exception:
+                    pass
+            self.processing_provider = None
+
+        if is_qt_alive(self._settings_dialog):
+            assert self._settings_dialog is not None
+            self._settings_dialog.close()
+            self._settings_dialog.deleteLater()
+        self._settings_dialog = None
+
+        if is_qt_alive(self._export_dialog):
+            assert self._export_dialog is not None
+            self._export_dialog.close()
+            self._export_dialog.deleteLater()
+        self._export_dialog = None
 
         if is_qt_alive(self.hud):
             assert self.hud is not None
@@ -201,7 +282,13 @@ class GehiPlugin(QObject):
         self.api.abort_all()
         self.server.stop()
 
-        for act in (self._action_toggle_hud, self._action_identify, self._action_stop_remove):
+        for act in (
+            self._action_toggle_hud,
+            self._action_identify,
+            self._action_export,
+            self._action_settings,
+            self._action_stop_remove,
+        ):
             if act is not None:
                 self.iface.removePluginWebMenu(self._menu_name, act)
         if self._toolbar is not None:
@@ -220,12 +307,22 @@ class GehiPlugin(QObject):
         canvas = self.iface.mapCanvas()
         self.hud = TimelineHud(self.state, canvas, parent=canvas.viewport())
         self.hud.identifyToggled.connect(self._sync_identify_from_hud)
+        self.hud.swipeToggled.connect(self._on_swipe_toggled)
+        self.hud.swipeOrientationRequested.connect(self._on_swipe_toggle_orientation)
+        self.hud.swipeBlinkRequested.connect(self._on_swipe_toggle_blink)
+        self.hud.swipeSetCompareBRequested.connect(self._on_swipe_set_compare_b)
+        self.hud.qaGridToggled.connect(self._on_qa_grid_toggled)
+        self.hud.exportRequested.connect(self._open_export_dialog)
+        self.hud.settingsRequested.connect(self._open_settings_dialog)
         self.hud.snapshotRequested.connect(self._create_snapshot_layer)
         self.hud.binaryPathRequested.connect(self._choose_binary_path)
         self.hud.stopAndRemoveRequested.connect(self._stop_service_and_remove_layer)
         self.hud.languageModeSelected.connect(self._on_language_mode_selected)
         self.hud.dockModeToggled.connect(self._set_hud_docked)
         self.hud.closeRequested.connect(self._hide_hud_only)
+        self.hud.set_qa_grid_active(bool(find_qa_layers()))
+        if self.swipe_controller is not None:
+            self.hud.set_swipe_checked(self.swipe_controller.is_active())
         return self.hud
 
     def _ensure_identify_dock(self) -> IdentifyDock:
@@ -323,6 +420,7 @@ class GehiPlugin(QObject):
         """Hides HUD ONLY, keeping the GEHi layer on canvas and `gehi serve` warm."""
         if is_qt_alive(self.hud):
             assert self.hud is not None
+            self.hud.set_playing(False)
             self.hud.hide()
         else:
             self.hud = None
@@ -416,6 +514,14 @@ class GehiPlugin(QObject):
 
     def _stop_service_and_remove_layer(self) -> None:
         self._hide_hud_only()
+        if self.swipe_controller is not None:
+            self.swipe_controller.stop()
+        self._swipe_layer_b = None
+        self._swipe_spec_b = None
+        remove_qa_layers()
+        if is_qt_alive(self.hud):
+            assert self.hud is not None
+            self.hud.set_qa_grid_active(False)
         if self.identify_tool is not None:
             canvas = self.iface.mapCanvas()
             if canvas is not None and canvas.mapTool() is self.identify_tool:
@@ -441,6 +547,10 @@ class GehiPlugin(QObject):
         if self._action_identify is not None:
             self._action_identify.setText(tr("GEHi Tile Identify"))
             self._action_identify.setToolTip(tr("Identify imagery tile metadata on map canvas"))
+        if self._action_export is not None:
+            self._action_export.setText(tr("Quick export imagery..."))
+        if self._action_settings is not None:
+            self._action_settings.setText(tr("Settings and diagnostics..."))
         if self._action_stop_remove is not None:
             self._action_stop_remove.setText(tr("Remove GEHi layer and stop service"))
         if is_qt_alive(self.hud):
@@ -484,17 +594,33 @@ class GehiPlugin(QObject):
         if self._pending_activate_identify:
             self._activate_identify_tool()
 
+        if self._pending_open_export:
+            self._pending_open_export = False
+            self._open_export_dialog()
+
+        if is_qt_alive(self._settings_dialog):
+            assert self._settings_dialog is not None
+            self._settings_dialog.update_server_info(info)
+
     def _on_server_restarted(self, info: ServerInfo) -> None:
         self.state.set_server_state("running", info.url, info)
         self.api.set_server(info)
         self._metrics_timer.start()
         if self.layers is not None:
             self.layers.reconnect_project_layers(info)
+        if self.swipe_controller is not None and self.swipe_controller.is_active() and self._swipe_spec_b is not None:
+            self._rebuild_swipe_layer_b(self._swipe_spec_b)
+        if is_qt_alive(self._settings_dialog):
+            assert self._settings_dialog is not None
+            self._settings_dialog.update_server_info(info)
 
     def _on_server_stopped(self) -> None:
         self._metrics_timer.stop()
         self.api.set_server(None)
         self.state.set_server_state("stopped")
+        if is_qt_alive(self._settings_dialog):
+            assert self._settings_dialog is not None
+            self._settings_dialog.update_server_info(None)
 
     def _on_server_error(self, message: str) -> None:
         self._metrics_timer.stop()
@@ -506,16 +632,49 @@ class GehiPlugin(QObject):
     def _on_binary_missing(self) -> None:
         self._pending_show_hud = False
         self._pending_activate_identify = False
+        self._pending_open_export = False
         self.state.set_server_state("stopped")
-        self._push_message(
-            tr("gehi binary not found"),
+        box = QMessageBox(self.iface.mainWindow())
+        box.setWindowTitle(tr("gehi binary not found"))
+        box.setText(
             tr(
                 "Could not locate the gehi CLI binary. "
-                "Please set its path in the GEHi settings menu."
-            ),
-            warning=True,
+                "Download it automatically or select an existing executable."
+            )
         )
-        self._choose_binary_path()
+        btn_download = box.addButton(
+            tr("Download & Install"),
+            QMessageBox.ButtonRole.AcceptRole
+            if hasattr(QMessageBox, "ButtonRole")
+            else QMessageBox.AcceptRole,
+        )
+        btn_browse = box.addButton(
+            tr("Browse..."),
+            QMessageBox.ButtonRole.ActionRole
+            if hasattr(QMessageBox, "ButtonRole")
+            else QMessageBox.ActionRole,
+        )
+        box.addButton(
+            tr("Cancel"),
+            QMessageBox.ButtonRole.RejectRole
+            if hasattr(QMessageBox, "ButtonRole")
+            else QMessageBox.RejectRole,
+        )
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_download:
+            dlg = BinaryDownloadDialog(self.iface.mainWindow())
+            dlg.binaryInstalled.connect(self._on_binary_installed)
+            dlg.exec()
+        elif clicked is btn_browse:
+            self._choose_binary_path()
+
+    def _on_binary_installed(self, path: str) -> None:
+        if path:
+            set_configured_binary_path(path)
+            self._pending_show_hud = True
+            self.state.set_server_state("starting")
+            self.server.restart()
 
     def _push_message(self, title: str, text: str, *, warning: bool = False) -> None:
         bar = self.iface.messageBar() if self.iface is not None else None
@@ -554,6 +713,7 @@ class GehiPlugin(QObject):
         if self.layers is None or not self.server.is_running:
             return
         self.layers.ensure_active_layer()
+        self._refresh_swipe_label_a()
 
     def _on_zoom_lock_changed(self, _locked: Any, _suspended: bool, _canvas_z: int) -> None:
         if self.layers is None or not self.server.is_running:
@@ -566,6 +726,224 @@ class GehiPlugin(QObject):
             return
         if self.layers.active_layer() is not None:
             self.layers.ensure_active_layer()
+
+    def _on_imagery_settings_changed(self) -> None:
+        if self.layers is None or not self.server.is_running:
+            return
+        if self.layers.active_layer() is not None:
+            self.layers.ensure_active_layer()
+
+    def _on_canvas_render_complete_for_timelapse(self) -> None:
+        if is_qt_alive(self.hud):
+            assert self.hud is not None
+            self.hud.notify_frame_rendered()
+
+    # ------------------------------------------------------------------
+    # Phase 2B: A/B Swipe, QA Grid Overlay, Settings & Quick Export
+    # ------------------------------------------------------------------
+    def _spec_badge(self, side: str, spec: LayerSpec) -> str:
+        date_lbl = spec.display_date or (tr("Latest") if spec.date == "latest" else spec.date)
+        return format_swipe_badge(side, source_display_label(spec.source), date_lbl)
+
+    def _refresh_swipe_label_a(self) -> None:
+        if self.swipe_controller is None or not self.swipe_controller.is_active():
+            return
+        spec_a = self.state.current_layer_spec(is_snapshot=False)
+        self.swipe_controller.update_label_a(self._spec_badge("A", spec_a))
+
+    def _rebuild_swipe_layer_b(self, spec_b: LayerSpec) -> bool:
+        if self.layers is None or self.swipe_controller is None:
+            return False
+        layer_b = self.layers.create_comparison_layer(spec_b)
+        if layer_b is None:
+            return False
+        self._swipe_layer_b = layer_b
+        self._swipe_spec_b = spec_b
+        spec_a = self.state.current_layer_spec(is_snapshot=False)
+        label_a = self._spec_badge("A", spec_a)
+        label_b = self._spec_badge("B", spec_b)
+        if self.swipe_controller.is_active():
+            self.swipe_controller.update_layer_b(layer_b, label_b)
+            self.swipe_controller.update_label_a(label_a)
+        else:
+            self.swipe_controller.start(layer_b, label_a, label_b)
+        return True
+
+    def _on_swipe_toggled(self, checked: bool) -> None:
+        if self.swipe_controller is None:
+            return
+        if not checked:
+            self.swipe_controller.stop()
+            self._swipe_layer_b = None
+            return
+        if not self.server.is_running or self.layers is None:
+            if is_qt_alive(self.hud):
+                assert self.hud is not None
+                self.hud.set_swipe_checked(False)
+            return
+        spec_b = self._swipe_spec_b or self.state.current_layer_spec(is_snapshot=False)
+        if not self._rebuild_swipe_layer_b(spec_b):
+            if is_qt_alive(self.hud):
+                assert self.hud is not None
+                self.hud.set_swipe_checked(False)
+            self._push_message(
+                tr("A/B swipe comparison"),
+                tr("Failed to initialize comparison layer."),
+                warning=True,
+            )
+
+    def _on_swipe_set_compare_b(self) -> None:
+        if not self.server.is_running or self.layers is None:
+            return
+        spec_b = self.state.current_layer_spec(is_snapshot=False)
+        self._rebuild_swipe_layer_b(spec_b)
+
+    def _on_swipe_toggle_orientation(self) -> None:
+        if self.swipe_controller is not None and self.swipe_controller.is_active():
+            self.swipe_controller.toggle_orientation()
+
+    def _on_swipe_toggle_blink(self) -> None:
+        if self.swipe_controller is not None and self.swipe_controller.is_active():
+            self.swipe_controller.toggle_blink()
+
+    def _on_swipe_active_changed(self, active: bool) -> None:
+        if is_qt_alive(self.hud):
+            assert self.hud is not None
+            self.hud.set_swipe_checked(active)
+
+    def _on_qa_grid_toggled(self, checked: bool) -> None:
+        if not checked:
+            remove_qa_layers()
+            if is_qt_alive(self.hud):
+                assert self.hud is not None
+                self.hud.set_qa_grid_active(False)
+            return
+        if not self.server.is_running or self.layers is None:
+            if is_qt_alive(self.hud):
+                assert self.hud is not None
+                self.hud.set_qa_grid_active(False)
+            return
+        vp = self.layers.get_canvas_viewport_wgs84()
+        if vp is None:
+            if is_qt_alive(self.hud):
+                assert self.hud is not None
+                self.hud.set_qa_grid_active(False)
+            return
+        bbox, _cx, _cy, zoom = vp
+        spec = self.state.current_layer_spec(is_snapshot=False)
+        self.api.fetch_qa_grid(
+            bbox,
+            zoom,
+            spec.source,
+            spec.date,
+            policy=spec.policy,
+            fallback=spec.fallback,
+            lock_zoom=spec.lock_zoom,
+            default_fallback=spec.default_fallback,
+            provider_inc=spec.provider_inc,
+            provider_exc=spec.provider_exc,
+        )
+
+    def _on_qa_grid_ready(self, _gen: int, payload: dict[str, Any]) -> None:
+        if QgsProject is None:
+            return
+        remove_qa_layers()
+        layer = build_qa_memory_layer(payload)
+        if layer is None:
+            if is_qt_alive(self.hud):
+                assert self.hud is not None
+                self.hud.set_qa_grid_active(False)
+            self._push_message(
+                tr("Tile QA Grid"),
+                tr("No tile QA records returned for current viewport."),
+                warning=True,
+            )
+            return
+        QgsProject.instance().addMapLayer(layer, True)
+        if is_qt_alive(self.hud):
+            assert self.hud is not None
+            self.hud.set_qa_grid_active(True)
+
+    def _on_qa_grid_failed(self, _gen: int, error: str) -> None:
+        if is_qt_alive(self.hud):
+            assert self.hud is not None
+            self.hud.set_qa_grid_active(False)
+        self._push_message(tr("Tile QA Grid"), error, warning=True)
+
+    def _open_settings_dialog(self) -> None:
+        if not is_qt_alive(self._settings_dialog):
+            self._settings_dialog = SettingsDialog(
+                self.state, self.server.server_info, self.iface.mainWindow()
+            )
+            self._settings_dialog.imagerySettingsApplied.connect(self._on_settings_imagery_applied)
+            self._settings_dialog.configUpdated.connect(self._on_settings_config_updated)
+            self._settings_dialog.cacheCleared.connect(self._on_settings_cache_cleared)
+            self._settings_dialog.restartServerRequested.connect(self._on_settings_restart_server)
+            self._settings_dialog.binaryPathChanged.connect(self._on_settings_binary_changed)
+        assert self._settings_dialog is not None
+        self._settings_dialog.update_server_info(self.server.server_info)
+        self._settings_dialog.show()
+        self._settings_dialog.raise_()
+        self._settings_dialog.activateWindow()
+
+    def _on_settings_imagery_applied(self, opts: dict[str, Any]) -> None:
+        self.state.update_imagery_settings(
+            policy=opts.get("policy"),
+            fallback=opts.get("fallback"),
+            default_fallback=opts.get("default_fallback"),
+            provider_inc=opts.get("provider_inc"),
+            provider_exc=opts.get("provider_exc"),
+            quality=opts.get("quality"),
+        )
+
+    def _on_settings_config_updated(self) -> None:
+        if self.layers is not None and self.server.is_running:
+            self.layers.trigger_dates_refresh()
+        self._poll_metrics()
+
+    def _on_settings_cache_cleared(self, _scope: str) -> None:
+        canvas = self.iface.mapCanvas()
+        if canvas is not None:
+            canvas.refresh()
+
+    def _on_settings_restart_server(self) -> None:
+        self.state.set_server_state("starting")
+        self.server.restart()
+
+    def _on_settings_binary_changed(self, path: str) -> None:
+        if path:
+            set_configured_binary_path(path)
+            if self.server.is_running:
+                self.state.set_server_state("starting")
+                self.server.restart()
+
+    def _open_export_dialog(self) -> None:
+        if not self.server.is_running:
+            self._pending_open_export = True
+            self.state.set_server_state("starting")
+            if not self.server.ensure_started():
+                self._pending_open_export = False
+            return
+        if is_qt_alive(self._export_dialog):
+            assert self._export_dialog is not None
+            self._export_dialog.close()
+            self._export_dialog.deleteLater()
+        self._export_dialog = ExportDialog(
+            self.iface, self.state, self.server.server_info, self.iface.mainWindow()
+        )
+        self._export_dialog.exportCompleted.connect(self._on_export_completed)
+        self._export_dialog.show()
+        self._export_dialog.raise_()
+        self._export_dialog.activateWindow()
+
+    def _on_export_completed(self, out_path: str, load_into_qgis: bool) -> None:
+        if load_into_qgis and self.layers is not None:
+            self.layers.load_exported_output(out_path)
+        self._push_message(
+            tr("GEHi Quick Export"),
+            tr("Export completed: {path}", path=out_path),
+            warning=False,
+        )
 
     # ------------------------------------------------------------------
     # API callbacks
@@ -618,6 +996,8 @@ class GehiPlugin(QObject):
             fallback=spec.fallback,
             lock_zoom=spec.lock_zoom,
             default_fallback=spec.default_fallback,
+            provider_inc=spec.provider_inc,
+            provider_exc=spec.provider_exc,
             hover=False,
         )
         self.api.fetch_point_dates(
@@ -643,6 +1023,8 @@ class GehiPlugin(QObject):
             fallback=spec.fallback,
             lock_zoom=spec.lock_zoom,
             default_fallback=spec.default_fallback,
+            provider_inc=spec.provider_inc,
+            provider_exc=spec.provider_exc,
             hover=True,
         )
 

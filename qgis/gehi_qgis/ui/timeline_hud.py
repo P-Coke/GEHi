@@ -1209,6 +1209,13 @@ class TimelineHud(QFrame):
     """Layer 0 wide floating/dockable historical imagery timeline bar (no QGraphicsOpacityEffect)."""
 
     identifyToggled = pyqtSignal(bool)
+    swipeToggled = pyqtSignal(bool)
+    swipeOrientationRequested = pyqtSignal()
+    swipeBlinkRequested = pyqtSignal()
+    swipeSetCompareBRequested = pyqtSignal()
+    qaGridToggled = pyqtSignal(bool)
+    exportRequested = pyqtSignal()
+    settingsRequested = pyqtSignal()
     snapshotRequested = pyqtSignal()
     binaryPathRequested = pyqtSignal()
     stopAndRemoveRequested = pyqtSignal()
@@ -1235,6 +1242,16 @@ class TimelineHud(QFrame):
         self._pending_step_delta: int = 0
         self._syncing_source_combo: bool = False
         self._applying_theme: bool = False
+        self._qa_grid_active: bool = False
+
+        # Render-gated timelapse playback state
+        self._playing: bool = False
+        self._waiting_for_render: bool = False
+        try:
+            saved_interval = int(QSettings().value("gehi/timelapse_interval_ms", 1500))
+        except (TypeError, ValueError):
+            saved_interval = 1500
+        self._timelapse_interval_ms: int = max(400, min(10_000, saved_interval))
 
         self.setObjectName("GehiTimelineHud")
         self.setMouseTracking(True)
@@ -1246,6 +1263,16 @@ class TimelineHud(QFrame):
         self._step_timer.setSingleShot(True)
         self._step_timer.setInterval(_STEP_COALESCE_MS)
         self._step_timer.timeout.connect(self._flush_step_delta)
+
+        # Render-gated timelapse pacing timer
+        self._play_timer = QTimer(self)
+        self._play_timer.setSingleShot(True)
+        self._play_timer.timeout.connect(self._on_timelapse_tick)
+
+        self._play_watchdog = QTimer(self)
+        self._play_watchdog.setSingleShot(True)
+        self._play_watchdog.setInterval(4000)
+        self._play_watchdog.timeout.connect(self._on_timelapse_watchdog)
 
         self._build_ui()
         self._connect_state()
@@ -1295,6 +1322,16 @@ class TimelineHud(QFrame):
         self._next_btn.clicked.connect(lambda: self._queue_step(1))
         layout.addWidget(self._next_btn, 0, Align.VCenter)
 
+        # 4b. Timelapse Play/Pause toggle (icon-only)
+        self._play_btn = self._make_icon_btn(
+            bundled="gehi_play.svg",
+            themes=("mActionPlay.svg",),
+            tooltip=tr("Play timelapse"),
+            checkable=True,
+        )
+        self._play_btn.toggled.connect(self._on_play_toggled)
+        layout.addWidget(self._play_btn, 0, Align.VCenter)
+
         # 5. Current date pill (fixed monospace width prevents HUD jitter during scrub/hover)
         self._date_btn = QToolButton(self)
         self._date_btn.setAutoRaise(True)
@@ -1331,6 +1368,16 @@ class TimelineHud(QFrame):
         )
         self._identify_btn.toggled.connect(self.identifyToggled.emit)
         layout.addWidget(self._identify_btn, 0, Align.VCenter)
+
+        # 7b. A/B Swipe comparison toggle (icon-only)
+        self._swipe_btn = self._make_icon_btn(
+            bundled="gehi_swipe.svg",
+            themes=("mActionSplitParts.svg",),
+            tooltip=tr("Toggle A/B swipe comparison"),
+            checkable=True,
+        )
+        self._swipe_btn.toggled.connect(self.swipeToggled.emit)
+        layout.addWidget(self._swipe_btn, 0, Align.VCenter)
 
         # 8. Pin / Float toggle (icon-only)
         self._pin_btn = self._make_icon_btn(
@@ -1403,7 +1450,9 @@ class TimelineHud(QFrame):
         for btn in (
             self._prev_btn,
             self._next_btn,
+            self._play_btn,
             self._identify_btn,
+            self._swipe_btn,
             self._pin_btn,
             self._menu_btn,
             self._close_btn,
@@ -1492,6 +1541,7 @@ class TimelineHud(QFrame):
         self._state.throttleWarningChanged.connect(self._on_throttle_changed)
 
     def cleanup(self) -> None:
+        self.set_playing(False)
         self._step_timer.stop()
         if self._viewport is not None:
             try:
@@ -1506,6 +1556,84 @@ class TimelineHud(QFrame):
     @property
     def dial(self) -> PrecisionDateDial:
         return self._slider
+
+    def is_playing(self) -> bool:
+        return self._playing
+
+    def playback_interval_ms(self) -> int:
+        return self._timelapse_interval_ms
+
+    def set_timelapse_interval_ms(self, interval_ms: int) -> None:
+        clamped = max(400, min(10_000, int(interval_ms)))
+        self._timelapse_interval_ms = clamped
+        QSettings().setValue("gehi/timelapse_interval_ms", clamped)
+
+    def set_playing(self, playing: bool) -> None:
+        want = bool(playing)
+        if want and self._slider.entry_count() < 2:
+            want = False
+        self._playing = want
+        self._waiting_for_render = False
+        self._play_timer.stop()
+        self._play_watchdog.stop()
+        if self._play_btn.isChecked() != want:
+            self._play_btn.blockSignals(True)
+            self._play_btn.setChecked(want)
+            self._play_btn.blockSignals(False)
+        self._refresh_play_button()
+        if want:
+            self._play_timer.start(self._timelapse_interval_ms)
+
+    def notify_frame_rendered(self) -> None:
+        """Called on map canvas renderComplete to pace timelapse without piling up frames."""
+        if not self._playing or not self._waiting_for_render:
+            return
+        self._waiting_for_render = False
+        self._play_watchdog.stop()
+        self._play_timer.start(self._timelapse_interval_ms)
+
+    def _on_play_toggled(self, checked: bool) -> None:
+        self.set_playing(checked)
+
+    def _on_timelapse_tick(self) -> None:
+        if not self._playing:
+            return
+        count = self._slider.entry_count()
+        if count < 2:
+            self.set_playing(False)
+            return
+        cur_idx = self._slider.selected_index()
+        next_idx = 0 if (cur_idx < 0 or cur_idx + 1 >= count) else cur_idx + 1
+        entry = self._slider.entry_at(next_idx)
+        if entry is None:
+            self.set_playing(False)
+            return
+        self._waiting_for_render = True
+        self._play_watchdog.start()
+        self._state.set_date(entry.selector, entry.display_date, item_source=entry.source)
+
+    def _on_timelapse_watchdog(self) -> None:
+        if not self._playing or not self._waiting_for_render:
+            return
+        self._waiting_for_render = False
+        self._play_timer.start(self._timelapse_interval_ms)
+
+    def _refresh_play_button(self) -> None:
+        if self._playing:
+            self._play_btn.setIcon(load_icon("gehi_pause.svg", ("mActionPause.svg",)))
+            self._play_btn.setToolTip(tr("Pause timelapse"))
+        else:
+            self._play_btn.setIcon(load_icon("gehi_play.svg", ("mActionPlay.svg",)))
+            self._play_btn.setToolTip(tr("Play timelapse"))
+
+    def set_swipe_checked(self, checked: bool) -> None:
+        if self._swipe_btn.isChecked() != checked:
+            self._swipe_btn.blockSignals(True)
+            self._swipe_btn.setChecked(checked)
+            self._swipe_btn.blockSignals(False)
+
+    def set_qa_grid_active(self, active: bool) -> None:
+        self._qa_grid_active = bool(active)
 
     def set_docked_visual(self, docked: bool) -> None:
         self._docked = docked
@@ -1563,6 +1691,8 @@ class TimelineHud(QFrame):
         self._next_btn.setToolTip(tr("Next available date (Right)"))
         self._date_btn.setToolTip(tr("Select imagery date"))
         self._identify_btn.setToolTip(tr("Tile Identify tool"))
+        self._swipe_btn.setToolTip(tr("Toggle A/B swipe comparison"))
+        self._refresh_play_button()
         self._menu_btn.setToolTip(tr("More options"))
         self._close_btn.setToolTip(tr("Hide timeline HUD (keep layer and service running)"))
         self._refresh_pin_tooltip()
@@ -1721,6 +1851,24 @@ class TimelineHud(QFrame):
         menu = self._settings_menu
         menu.clear()
 
+        export_act = QAction(
+            load_icon("gehi_export.svg", ("mActionFileSaveAs.svg",)),
+            tr("Quick export imagery..."),
+            menu,
+        )
+        export_act.triggered.connect(self.exportRequested.emit)
+        menu.addAction(export_act)
+
+        qa_act = QAction(
+            load_icon("gehi_qa.svg", ("mActionShowAllLayers.svg",)),
+            tr("Toggle Tile QA Grid overlay"),
+            menu,
+        )
+        qa_act.setCheckable(True)
+        qa_act.setChecked(self._qa_grid_active)
+        qa_act.triggered.connect(self.qaGridToggled.emit)
+        menu.addAction(qa_act)
+
         snap_act = QAction(
             load_icon("gehi_snapshot.svg", ("mActionAddRasterLayer.svg",)),
             tr("Pin current date as snapshot layer"),
@@ -1728,6 +1876,41 @@ class TimelineHud(QFrame):
         )
         snap_act.triggered.connect(self.snapshotRequested.emit)
         menu.addAction(snap_act)
+
+        swipe_menu = menu.addMenu(tr("A/B swipe comparison"))
+        sw_toggle = QAction(tr("Enable A/B swipe"), swipe_menu)
+        sw_toggle.setCheckable(True)
+        sw_toggle.setChecked(self._swipe_btn.isChecked())
+        sw_toggle.triggered.connect(self.swipeToggled.emit)
+        swipe_menu.addAction(sw_toggle)
+
+        sw_set_b = QAction(tr("Set current date as Compare B"), swipe_menu)
+        sw_set_b.triggered.connect(self.swipeSetCompareBRequested.emit)
+        swipe_menu.addAction(sw_set_b)
+
+        sw_orient = QAction(tr("Switch vertical / horizontal split"), swipe_menu)
+        sw_orient.setEnabled(self._swipe_btn.isChecked())
+        sw_orient.triggered.connect(self.swipeOrientationRequested.emit)
+        swipe_menu.addAction(sw_orient)
+
+        sw_blink = QAction(tr("Blink A / B (Space)"), swipe_menu)
+        sw_blink.setEnabled(self._swipe_btn.isChecked())
+        sw_blink.triggered.connect(self.swipeBlinkRequested.emit)
+        swipe_menu.addAction(sw_blink)
+
+        play_menu = menu.addMenu(tr("Timelapse speed"))
+        for ms, label in (
+            (800, tr("Fast (0.8 s)")),
+            (1500, tr("Normal (1.5 s)")),
+            (2500, tr("Slow (2.5 s)")),
+        ):
+            act = QAction(label, play_menu)
+            act.setCheckable(True)
+            act.setChecked(self._timelapse_interval_ms == ms)
+            act.triggered.connect(lambda _c=False, v=ms: self.set_timelapse_interval_ms(v))
+            play_menu.addAction(act)
+
+        menu.addSeparator()
 
         dial_menu = menu.addMenu(tr("Timeline dial"))
         self._slider.populate_settings_menu(dial_menu)
@@ -1759,6 +1942,14 @@ class TimelineHud(QFrame):
                 lambda _checked=False, lm=lang_id: self.languageModeSelected.emit(lm)
             )
             lang_menu.addAction(act)
+
+        settings_act = QAction(
+            load_icon("gehi_menu.svg", ("mActionOptions.svg",)),
+            tr("Settings and diagnostics..."),
+            menu,
+        )
+        settings_act.triggered.connect(self.settingsRequested.emit)
+        menu.addAction(settings_act)
 
         bin_act = QAction(tr("Set gehi binary path..."), menu)
         bin_act.triggered.connect(self.binaryPathRequested.emit)
@@ -1801,6 +1992,7 @@ class TimelineHud(QFrame):
         self._state.set_source(src)
 
     def _on_state_source_changed(self, source: str) -> None:
+        self.set_playing(False)
         self._syncing_source_combo = True
         for i in range(self._source_combo.count()):
             if self._source_combo.itemData(i, ItemDataRole.UserRole) == source:
@@ -1858,6 +2050,7 @@ class TimelineHud(QFrame):
         self._refresh_date_pill()
 
     def _on_slider_committed(self, selector: str, display: str, item_source: str) -> None:
+        self.set_playing(False)
         self._state.set_date(selector, display, item_source=item_source)
 
     def _queue_step(self, delta: int) -> None:
