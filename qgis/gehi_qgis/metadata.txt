@@ -1,0 +1,19 @@
+[general]
+name=GEHi Historical Imagery
+qgisMinimumVersion=3.40
+qgisMaximumVersion=4.99
+supportsQt6=True
+description=Interactive Google Earth Historical Imagery and Esri World Imagery Wayback browser for QGIS (WMTS 512px, timeline HUD, tile identify, and point filmstrip).
+about=GEHi brings Google Earth Pro-class historical satellite imagery browsing into QGIS via a high-performance local Rust tile server (gehi serve), featuring a floating date-tick timeline HUD, 512px native 96 DPI WMTS streaming, double-buffered flicker-free date switching, zoom lock with anti-explosion guard, Tile Identify, and Point Filmstrip comparison.
+version=0.1.0
+author=P-Coke
+email=noreply@github.com
+homepage=https://github.com/P-Coke/GEHi
+repository=https://github.com/P-Coke/GEHi
+tracker=https://github.com/P-Coke/GEHi/issues
+category=Web
+tags=google earth,historical imagery,wayback,esri,wmts,satellite,time series,remote sensing
+icon=resources/icons/gehi_main.svg
+experimental=True
+deprecated=False
+hasProcessingProvider=no
