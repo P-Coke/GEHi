@@ -168,7 +168,7 @@ impl RuntimeEngines {
                 }
             };
             let wb_fut = async {
-                if this.wayback.fetch_releases(false).await.is_ok() {
+                if this.wayback.prewarm().await.is_ok() {
                     this.wayback_ready.store(true, Ordering::Relaxed);
                 }
             };

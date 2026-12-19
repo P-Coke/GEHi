@@ -76,6 +76,8 @@ fn allowlist_accepts_canonical_wayback_endpoints() {
         "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/WMTS/1.0.0/default028mm/MapServer/tile/22869/15/12345/23456",
         "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tilemap/22869/15/12345/23456",
         "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tilemap/22869/15/12345/23456?f=json",
+        "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tilemap/22869/15/12345/23456/16/16",
+        "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tilemap/22869/15/12345/23456/32/4?f=json",
         "https://wayback.maptiles.arcgis.com/arcgis/rest/services/world_imagery/mapserver/tile/10/0/0/0",
         "https://metadata.maptiles.arcgis.com/arcgis/rest/services/World_Imagery_Metadata_2024_r05/MapServer",
         "https://metadata.maptiles.arcgis.com/arcgis/rest/services/World_Imagery_Metadata_2024_r05/MapServer/4/query?where=1=1&f=json",
@@ -1246,6 +1248,204 @@ async fn wayback_jpeg_passthrough_sidecars_plan_read_array_dump_and_batch_dedup(
         .await
         .unwrap();
     assert_eq!(map.len(), tiles.len());
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn wayback_block_tilemap_real_coverage_and_metadata_enrichment() {
+    use gehi_core::engine::DateMatchPolicy;
+
+    // Also verify block tilemap allowlist bounds
+    assert!(
+        validate_wayback_url(
+            "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tilemap/22869/15/100/200/65/4"
+        )
+        .is_err()
+    );
+    assert!(
+        validate_wayback_url(
+            "https://wayback.maptiles.arcgis.com/arcgis/rest/services/World_Imagery/MapServer/tile/22869/15/100/200/4/4"
+        )
+        .is_err()
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    // 2x2 tile grid at z=16 inside a single 128x128 ArcGIS bundle: x in [53952, 53953], y in [24800, 24801]
+    let z = 16u8;
+    let t00 = WaybackTile {
+        z,
+        x: 53952,
+        y: 24800,
+    };
+    let t11 = WaybackTile {
+        z,
+        x: 53953,
+        y: 24801,
+    };
+    let b00 = t00.wgs84_bounds();
+    let b11 = t11.wgs84_bounds();
+    let aoi = Aoi::from_bbox(BBox {
+        west: b00.west + 0.0001,
+        south: b11.south + 0.0001,
+        east: b11.east - 0.0001,
+        north: b00.north - 0.0001,
+    });
+    let aoi_tiles = aoi_to_xyz_tiles(&aoi, z).unwrap();
+    assert_eq!(aoi_tiles.len(), 4);
+
+    let block_hits = Arc::new(AtomicUsize::new(0));
+    let single_hits = Arc::new(AtomicUsize::new(0));
+    let meta_hits = Arc::new(AtomicUsize::new(0));
+    let block_hits_srv = Arc::clone(&block_hits);
+    let single_hits_srv = Arc::clone(&single_hits);
+    let meta_hits_srv = Arc::clone(&meta_hits);
+    let base_for_srv = base_url.clone();
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let bh = Arc::clone(&block_hits_srv);
+            let sh = Arc::clone(&single_hits_srv);
+            let mh = Arc::clone(&meta_hits_srv);
+            let b_url = base_for_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let raw_target = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let path = raw_target.split('?').next().unwrap_or(raw_target);
+
+                let (status, body) = if path == "/waybackconfig.json" {
+                    // 2 releases: r200 (2025-06-01, updates only left column = 2/4 tiles) and
+                    // r100 (2023-01-15, base covering all 4/4 tiles).
+                    let cfg = format!(
+                        r#"{{
+                          "200": {{
+                            "itemTitle": "World Imagery (Wayback 2025-06-01)",
+                            "itemURL": "{b_url}/tile/200/{{level}}/{{row}}/{{col}}",
+                            "metadataLayerUrl": "{b_url}/meta/2025_r06/MapServer"
+                          }},
+                          "100": {{
+                            "itemTitle": "World Imagery (Wayback 2023-01-15)",
+                            "itemURL": "{b_url}/tile/100/{{level}}/{{row}}/{{col}}",
+                            "metadataLayerUrl": "{b_url}/meta/2023_r01/MapServer"
+                          }}
+                        }}"#
+                    );
+                    ("200 OK", cfg.into_bytes())
+                } else if path == "/tilemap/200/16/24800/53952/2/2" {
+                    bh.fetch_add(1, Ordering::Relaxed);
+                    // Left col (dx=0) changed at r200; right col (dx=1) still points to r100!
+                    (
+                        "200 OK",
+                        br#"{"location":{"left":53952,"top":24800,"width":2,"height":2},"data":[1,1,1,1],"select":[200,100,200,100]}"#
+                            .to_vec(),
+                    )
+                } else if path == "/tilemap/100/16/24800/53952/2/2" {
+                    bh.fetch_add(1, Ordering::Relaxed);
+                    (
+                        "200 OK",
+                        br#"{"location":{"left":53952,"top":24800,"width":2,"height":2},"data":[1,1,1,1],"select":[100,100,100,100]}"#
+                            .to_vec(),
+                    )
+                } else if path.starts_with("/tilemap/200/16/") {
+                    sh.fetch_add(1, Ordering::Relaxed);
+                    ("200 OK", br#"{"data":[1],"select":[200]}"#.to_vec())
+                } else if path.starts_with("/tilemap/100/16/") {
+                    sh.fetch_add(1, Ordering::Relaxed);
+                    ("200 OK", br#"{"data":[1],"select":[100]}"#.to_vec())
+                } else if path == "/meta/2025_r06/MapServer/7/query" {
+                    mh.fetch_add(1, Ordering::Relaxed);
+                    (
+                        "200 OK",
+                        br#"{"features":[{"attributes":{"SRC_DATE":20260126,"SRC_RES":0.34,"SRC_ACC":8.47,"NICE_NAME":"Vivid Advanced","NICE_DESC":"Vantor","SRC_DESC":"LG06"}}]}"#
+                            .to_vec(),
+                    )
+                } else {
+                    ("404 Not Found", b"not found".to_vec())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let client = make_test_wayback_client(&tmp, &base_url);
+
+    // 1. Verify AOI availability uses 2D block tilemap (zero 1x1 probes) and computes real coverage
+    let avail = client
+        .query_aoi_availability(&aoi, z, None, None)
+        .await
+        .unwrap();
+    assert_eq!(avail.len(), 2);
+    assert_eq!(block_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(single_hits.load(Ordering::Relaxed), 0);
+
+    let r200 = avail.iter().find(|r| r.release_num == 200).unwrap();
+    assert_eq!(r200.sampled_tiles, 4);
+    assert_eq!(r200.changed_tiles, 2);
+    assert!((r200.coverage_ratio - 0.5).abs() < 1e-6);
+
+    let r100 = avail.iter().find(|r| r.release_num == 100).unwrap();
+    assert_eq!(r100.sampled_tiles, 4);
+    assert_eq!(r100.changed_tiles, 4);
+    assert!((r100.coverage_ratio - 1.0).abs() < 1e-6);
+
+    // 2. Verify identify_point_tile enriches copyright via metadataLayerUrl and caches in SQLite
+    let cx = 0.5 * (b00.west + b00.east);
+    let cy = 0.5 * (b00.south + b00.north);
+    let id1 = client
+        .identify_point_tile(
+            cx,
+            cy,
+            z,
+            Some(200),
+            None,
+            DateMatchPolicy::OnOrBefore,
+            None,
+        )
+        .await
+        .unwrap();
+    let cp = id1.copyright.as_deref().unwrap_or("");
+    assert!(cp.contains("Vantor / Vivid Advanced (LG06)"), "got: {cp}");
+    assert!(cp.contains("captured 2026-01-26"), "got: {cp}");
+    assert!(cp.contains("0.34m"), "got: {cp}");
+    assert_eq!(meta_hits.load(Ordering::Relaxed), 1);
+
+    // Second identify at same tile hits SQLite cache for metadata (zero extra HTTP requests!)
+    let id2 = client
+        .identify_point_tile(
+            cx,
+            cy,
+            z,
+            Some(200),
+            None,
+            DateMatchPolicy::OnOrBefore,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(id2.copyright, id1.copyright);
+    assert_eq!(meta_hits.load(Ordering::Relaxed), 1);
 
     server.abort();
 }

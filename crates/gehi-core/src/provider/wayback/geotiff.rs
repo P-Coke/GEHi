@@ -19,12 +19,13 @@ use crate::raster::{
 };
 use crate::tile::Aoi;
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use tiff_core::{ByteOrder, Predictor};
 use tiff_writer::JpegOptions;
 use tiff_writer::compress::{BlockEncodingOptions, compress_block};
+use tokio::task::JoinSet;
 
 /// Deduplicated cross-task map of prefetched Wayback JPEG tiles keyed by `(release_num, tile)`.
 pub type WaybackPrefetchMap = HashMap<(u32, WaybackTile), Arc<Vec<u8>>>;
@@ -214,114 +215,173 @@ impl WaybackClient {
         let mut writer_state: Option<PassthroughWriterState> = None;
         let mut tiles_written = 0usize;
 
-        for ty in 0..tiles_down {
-            let y = tile_y0 + (ty as u32);
-            let mut row_tiles = Vec::with_capacity(tiles_across);
-            let mut to_fetch = Vec::new();
-            for tx in 0..tiles_across {
-                let tile = WaybackTile {
-                    z,
-                    x: tile_x0 + (tx as u32),
-                    y,
-                };
-                row_tiles.push(tile);
-                let in_prefetched =
-                    prefetched.is_some_and(|m| m.contains_key(&(release.release_num, tile)));
-                if !in_prefetched {
-                    to_fetch.push(tile);
+        // Continuous cross-row sliding-window pipeline: saturates full AIMD/BBR concurrency
+        // across row boundaries with zero row-end tail stalls while keeping RAM O(width + inflight).
+        let max_inflight = self.max_download_concurrency();
+        let max_lookahead_rows = ((max_inflight.saturating_mul(2)) / tiles_across.max(1))
+            .max(2)
+            .min(tiles_down.max(1));
+
+        let mut pending_queue: VecDeque<(usize, usize, WaybackTile)> = VecDeque::new();
+        let mut queued_rows = 0usize;
+        let mut next_write_row = 0usize;
+        let mut ready_rows: HashMap<usize, Vec<Option<Vec<u8>>>> = HashMap::new();
+        let mut row_remaining: HashMap<usize, usize> = HashMap::new();
+        let mut join_set: JoinSet<(usize, usize, WaybackTile, Result<Vec<u8>>)> = JoinSet::new();
+
+        while next_write_row < tiles_down {
+            // Enqueue future rows up to bounded lookahead budget.
+            while queued_rows < tiles_down && (queued_rows - next_write_row) < max_lookahead_rows {
+                let ty = queued_rows;
+                queued_rows += 1;
+                let y = tile_y0 + (ty as u32);
+                let mut slots: Vec<Option<Vec<u8>>> = vec![None; tiles_across];
+                let mut missing = 0usize;
+                for (tx, slot) in slots.iter_mut().enumerate() {
+                    let tile = WaybackTile {
+                        z,
+                        x: tile_x0 + (tx as u32),
+                        y,
+                    };
+                    if let Some(b) = prefetched.and_then(|m| m.get(&(release.release_num, tile))) {
+                        *slot = Some((**b).clone());
+                    } else {
+                        missing += 1;
+                        pending_queue.push_back((ty, tx, tile));
+                    }
                 }
+                ready_rows.insert(ty, slots);
+                row_remaining.insert(ty, missing);
             }
 
-            let fetched_map: HashMap<WaybackTile, Vec<u8>> = if to_fetch.is_empty() {
-                HashMap::new()
-            } else {
-                self.fetch_tiles_concurrent(release, &to_fetch, false)
-                    .await?
-                    .into_iter()
-                    .collect()
-            };
-
-            for (tx, tile) in row_tiles.into_iter().enumerate() {
-                let raw_slice: &[u8] = if let Some(b) = fetched_map.get(&tile) {
-                    b.as_slice()
-                } else if let Some(b) = prefetched.and_then(|m| m.get(&(release.release_num, tile)))
-                {
-                    b.as_slice()
-                } else {
-                    return Err(GehiError::no_data(format!(
-                        "Missing Wayback tile ({}/{}/{}) during passthrough export",
-                        tile.z, tile.x, tile.y
-                    )));
+            // Fill all available network concurrency slots across lookahead rows.
+            while join_set.len() < max_inflight {
+                let Some((ty, tx, tile)) = pending_queue.pop_front() else {
+                    break;
                 };
+                let client = self.clone();
+                let rel = release.clone();
+                join_set.spawn(async move {
+                    let res = client.fetch_tile_jpeg(&rel, tile).await;
+                    (ty, tx, tile, res)
+                });
+            }
 
-                let trimmed = validate_jpeg_bytes(raw_slice)?;
-                let hdr = inspect_jpeg_header(trimmed)?;
-                if usize::from(hdr.width) != TILE_SIZE || usize::from(hdr.height) != TILE_SIZE {
-                    return Err(GehiError::protocol(format!(
-                        "Wayback tile ({}/{}/{}) has dimensions {}x{}, expected {TILE_SIZE}x{TILE_SIZE}",
-                        tile.z, tile.x, tile.y, hdr.width, hdr.height
-                    )));
-                }
-
-                if writer_state.is_none() {
-                    let (w, h) =
-                        init_wayback_passthrough_writer(out_path, &grid, opts.bigtiff, hdr)?;
-                    writer_state = Some(PassthroughWriterState {
-                        writer: w,
-                        handle: h,
-                        expected_subsampling: hdr.ycbcr_subsampling,
-                        expected_is_rgb: hdr.is_rgb,
-                    });
-                }
-
-                let state = writer_state.as_mut().expect("writer initialized");
-                let block_index = ty * tiles_across + tx;
-                let compatible = hdr.components == 3
-                    && hdr.is_rgb == state.expected_is_rgb
-                    && (hdr.is_rgb || hdr.ycbcr_subsampling == state.expected_subsampling);
-
-                if compatible {
-                    state
-                        .writer
-                        .write_block_raw(&state.handle, block_index, trimmed)
-                        .map_err(|e| {
-                            GehiError::io(format!(
-                                "Failed to write Wayback raw JPEG block {block_index}: {e}"
-                            ))
-                        })?;
-                } else {
-                    let rgb = validate_and_decode_jpeg(trimmed)?;
-                    let jpeg_opts = JpegOptions { quality: 90 };
-                    let transcoded = compress_block(
-                        &rgb.data,
-                        BlockEncodingOptions {
-                            byte_order: ByteOrder::LittleEndian,
-                            compression: tiff_core::Compression::Jpeg,
-                            predictor: Predictor::None,
-                            samples_per_pixel: 3,
-                            row_width_pixels: TILE_SIZE,
-                            jpeg_options: Some(&jpeg_opts),
-                            jpeg_sampling: Some(state.expected_subsampling),
-                            deflate_level: None,
-                        },
-                        0,
-                    )
-                    .map_err(|e| {
-                        GehiError::io(format!(
-                            "Failed to transcode mismatched Wayback JPEG tile ({}/{}/{}): {e}",
+            // Drain any completed rows in strict top-to-bottom GeoTIFF block order.
+            while next_write_row < tiles_down
+                && row_remaining.get(&next_write_row).copied().unwrap_or(1) == 0
+            {
+                let ty = next_write_row;
+                next_write_row += 1;
+                row_remaining.remove(&ty);
+                let row_slots = ready_rows.remove(&ty).unwrap_or_default();
+                let y = tile_y0 + (ty as u32);
+                for (tx, raw_opt) in row_slots.into_iter().enumerate() {
+                    let tile = WaybackTile {
+                        z,
+                        x: tile_x0 + (tx as u32),
+                        y,
+                    };
+                    let raw = raw_opt.ok_or_else(|| {
+                        GehiError::no_data(format!(
+                            "Missing Wayback tile ({}/{}/{}) during passthrough export",
                             tile.z, tile.x, tile.y
                         ))
                     })?;
-                    state
-                        .writer
-                        .write_block_raw(&state.handle, block_index, &transcoded)
+                    let trimmed = validate_jpeg_bytes(&raw)?;
+                    let hdr = inspect_jpeg_header(trimmed)?;
+                    if usize::from(hdr.width) != TILE_SIZE || usize::from(hdr.height) != TILE_SIZE {
+                        return Err(GehiError::protocol(format!(
+                            "Wayback tile ({}/{}/{}) has dimensions {}x{}, expected {TILE_SIZE}x{TILE_SIZE}",
+                            tile.z, tile.x, tile.y, hdr.width, hdr.height
+                        )));
+                    }
+
+                    if writer_state.is_none() {
+                        let (w, h) =
+                            init_wayback_passthrough_writer(out_path, &grid, opts.bigtiff, hdr)?;
+                        writer_state = Some(PassthroughWriterState {
+                            writer: w,
+                            handle: h,
+                            expected_subsampling: hdr.ycbcr_subsampling,
+                            expected_is_rgb: hdr.is_rgb,
+                        });
+                    }
+
+                    let state = writer_state.as_mut().expect("writer initialized");
+                    let block_index = ty * tiles_across + tx;
+                    let compatible = hdr.components == 3
+                        && hdr.is_rgb == state.expected_is_rgb
+                        && (hdr.is_rgb || hdr.ycbcr_subsampling == state.expected_subsampling);
+
+                    if compatible {
+                        state
+                            .writer
+                            .write_block_raw(&state.handle, block_index, trimmed)
+                            .map_err(|e| {
+                                GehiError::io(format!(
+                                    "Failed to write Wayback raw JPEG block {block_index}: {e}"
+                                ))
+                            })?;
+                    } else {
+                        let rgb = validate_and_decode_jpeg(trimmed)?;
+                        let jpeg_opts = JpegOptions { quality: 90 };
+                        let transcoded = compress_block(
+                            &rgb.data,
+                            BlockEncodingOptions {
+                                byte_order: ByteOrder::LittleEndian,
+                                compression: tiff_core::Compression::Jpeg,
+                                predictor: Predictor::None,
+                                samples_per_pixel: 3,
+                                row_width_pixels: TILE_SIZE,
+                                jpeg_options: Some(&jpeg_opts),
+                                jpeg_sampling: Some(state.expected_subsampling),
+                                deflate_level: None,
+                            },
+                            0,
+                        )
                         .map_err(|e| {
                             GehiError::io(format!(
-                                "Failed to write transcoded Wayback JPEG block {block_index}: {e}"
+                                "Failed to transcode mismatched Wayback JPEG tile ({}/{}/{}): {e}",
+                                tile.z, tile.x, tile.y
                             ))
                         })?;
+                        state
+                            .writer
+                            .write_block_raw(&state.handle, block_index, &transcoded)
+                            .map_err(|e| {
+                                GehiError::io(format!(
+                                    "Failed to write transcoded Wayback JPEG block {block_index}: {e}"
+                                ))
+                            })?;
+                    }
+                    tiles_written += 1;
                 }
-                tiles_written += 1;
+            }
+
+            if next_write_row >= tiles_down {
+                break;
+            }
+
+            if let Some(joined) = join_set.join_next().await {
+                let (ty, tx, _tile, res) = joined.map_err(|e| {
+                    GehiError::io(format!("Wayback passthrough fetch task panicked: {e}"))
+                })?;
+                let bytes = match res {
+                    Ok(b) => b,
+                    Err(err) => {
+                        join_set.abort_all();
+                        return Err(err);
+                    }
+                };
+                if let Some(slots) = ready_rows.get_mut(&ty) {
+                    slots[tx] = Some(bytes);
+                }
+                if let Some(rem) = row_remaining.get_mut(&ty) {
+                    *rem = rem.saturating_sub(1);
+                }
+            } else if pending_queue.is_empty() && queued_rows >= tiles_down {
+                break;
             }
         }
 
@@ -407,55 +467,123 @@ impl WaybackClient {
         let mut active_tiles: HashMap<WaybackTile, RgbTile> = HashMap::new();
         let mut tiles_written = 0usize;
 
-        for (stripe_row, entering) in stripe_enters.into_iter().enumerate() {
-            if !entering.is_empty() {
-                let mut to_fetch = Vec::new();
-                for &tile in &entering {
+        // Continuous cross-stripe sliding-window fetch + parallel JPEG decode overlapped with I/O.
+        let max_inflight = self.max_download_concurrency();
+        let avg_stripe_tiles = (xyz_tiles.len() / tiles_down.max(1)).max(1);
+        let max_lookahead_stripes = ((max_inflight.saturating_mul(2)) / avg_stripe_tiles)
+            .max(2)
+            .min(tiles_down.max(1));
+
+        let mut pending_queue: VecDeque<(usize, WaybackTile)> = VecDeque::new();
+        let mut queued_stripes = 0usize;
+        let mut next_write_stripe = 0usize;
+        let mut stripe_remaining: Vec<usize> = vec![0; tiles_down];
+        let mut buffered_decoded: HashMap<usize, Vec<(WaybackTile, RgbTile)>> = HashMap::new();
+        let mut join_set: JoinSet<(usize, WaybackTile, Result<RgbTile>)> = JoinSet::new();
+
+        while next_write_stripe < tiles_down {
+            while queued_stripes < tiles_down
+                && (queued_stripes - next_write_stripe) < max_lookahead_stripes
+            {
+                let sr = queued_stripes;
+                queued_stripes += 1;
+                let entering = std::mem::take(&mut stripe_enters[sr]);
+                let mut missing = 0usize;
+                let mut ready_for_sr = Vec::new();
+                for tile in entering {
                     if let Some(raw) = prefetched.and_then(|m| m.get(&(release.release_num, tile)))
                     {
                         let rgb = validate_and_decode_jpeg(raw)?;
-                        active_tiles.insert(tile, rgb);
-                        tiles_written += 1;
+                        ready_for_sr.push((tile, rgb));
                     } else {
-                        to_fetch.push(tile);
+                        missing += 1;
+                        pending_queue.push_back((sr, tile));
                     }
                 }
-                if !to_fetch.is_empty() {
-                    let fetched = self
-                        .fetch_tiles_concurrent(release, &to_fetch, false)
-                        .await?;
-                    for (tile, jpeg) in fetched {
-                        let rgb = validate_and_decode_jpeg(&jpeg)?;
+                stripe_remaining[sr] = missing;
+                if !ready_for_sr.is_empty() {
+                    buffered_decoded.insert(sr, ready_for_sr);
+                }
+            }
+
+            while join_set.len() < max_inflight {
+                let Some((sr, tile)) = pending_queue.pop_front() else {
+                    break;
+                };
+                let client = self.clone();
+                let rel = release.clone();
+                join_set.spawn(async move {
+                    let res = match client.fetch_tile_jpeg(&rel, tile).await {
+                        Ok(jpeg) => {
+                            tokio::task::spawn_blocking(move || validate_and_decode_jpeg(&jpeg))
+                                .await
+                                .map_err(|e| {
+                                    GehiError::io(format!("Wayback JPEG decode join failed: {e}"))
+                                })
+                                .and_then(|r| r)
+                        }
+                        Err(e) => Err(e),
+                    };
+                    (sr, tile, res)
+                });
+            }
+
+            while next_write_stripe < tiles_down && stripe_remaining[next_write_stripe] == 0 {
+                let stripe_row = next_write_stripe;
+                next_write_stripe += 1;
+                if let Some(decoded_list) = buffered_decoded.remove(&stripe_row) {
+                    for (tile, rgb) in decoded_list {
                         active_tiles.insert(tile, rgb);
                         tiles_written += 1;
                     }
                 }
+
+                let stripe_tiles: Vec<(&WaybackTile, &RgbTile)> = active_tiles.iter().collect();
+                let stripe_h = write_wayback_stripe(
+                    &mut writer,
+                    &handle,
+                    &grid,
+                    aoi,
+                    stripe_row,
+                    bands,
+                    opts.clip_aoi,
+                    &stripe_tiles,
+                    &mut stripe_buf,
+                    &mut block_buf,
+                )?;
+
+                if let Some(ref mut acc) = preview_acc {
+                    acc.ingest_stripe(stripe_row * TILE_SIZE, stripe_h, &stripe_buf);
+                }
+
+                active_tiles.retain(|tile, _| {
+                    tile_last_stripe
+                        .get(tile)
+                        .copied()
+                        .is_some_and(|last| last > stripe_row)
+                });
             }
 
-            let stripe_tiles: Vec<(&WaybackTile, &RgbTile)> = active_tiles.iter().collect();
-            let stripe_h = write_wayback_stripe(
-                &mut writer,
-                &handle,
-                &grid,
-                aoi,
-                stripe_row,
-                bands,
-                opts.clip_aoi,
-                &stripe_tiles,
-                &mut stripe_buf,
-                &mut block_buf,
-            )?;
-
-            if let Some(ref mut acc) = preview_acc {
-                acc.ingest_stripe(stripe_row * TILE_SIZE, stripe_h, &stripe_buf);
+            if next_write_stripe >= tiles_down {
+                break;
             }
 
-            active_tiles.retain(|tile, _| {
-                tile_last_stripe
-                    .get(tile)
-                    .copied()
-                    .is_some_and(|last| last > stripe_row)
-            });
+            if let Some(joined) = join_set.join_next().await {
+                let (sr, tile, res) = joined.map_err(|e| {
+                    GehiError::io(format!("Wayback streaming decode task panicked: {e}"))
+                })?;
+                let rgb = match res {
+                    Ok(r) => r,
+                    Err(err) => {
+                        join_set.abort_all();
+                        return Err(err);
+                    }
+                };
+                buffered_decoded.entry(sr).or_default().push((tile, rgb));
+                stripe_remaining[sr] = stripe_remaining[sr].saturating_sub(1);
+            } else if pending_queue.is_empty() && queued_stripes >= tiles_down {
+                break;
+            }
         }
 
         let mut report = finalize_wayback_tiff(

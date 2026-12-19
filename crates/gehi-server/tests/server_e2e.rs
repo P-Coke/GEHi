@@ -876,6 +876,93 @@ async fn server_e2e_auth_singleflight_tiles_meta_and_jobs() {
         "lightweight /api/viewport must retain default 2 MiB body limit"
     );
 
+    // 18. GET /api/point-dates across zooms for both Google and Wayback (zero imagery HTTP)
+    let pd_google_resp = http
+        .get(format!(
+            "{base}/api/point-dates?lon=45&lat=45&source=google&min_zoom=1&max_zoom=2&fallback=0&token={token}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pd_google_resp.status().as_u16(), 200);
+    let pd_google: serde_json::Value =
+        serde_json::from_slice(&pd_google_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(pd_google["ok"], true);
+    assert_eq!(pd_google["source"], "google");
+    let per_zoom = pd_google["per_zoom"].as_array().unwrap();
+    assert_eq!(per_zoom.len(), 2);
+    let z2_row = per_zoom.iter().find(|r| r["zoom"] == 2).unwrap();
+    assert_eq!(z2_row["date_count"], 1);
+    assert_eq!(z2_row["is_fallback"], false);
+    assert_eq!(z2_row["dated_tiles"][0]["date"], "2024-09-01");
+    assert_eq!(z2_row["dated_tiles"][0]["copyright"], "Airbus DS");
+    assert!(z2_row["gsd_m"].as_f64().unwrap() > 10_000.0);
+    assert!(
+        z2_row["tile_bounds"]["east"].as_f64().unwrap()
+            > z2_row["tile_bounds"]["west"].as_f64().unwrap()
+    );
+
+    let pd_wb_resp = http
+        .get(format!(
+            "{base}/api/point-dates?lon=45&lat=45&source=wayback&min_zoom=2&max_zoom=2&token={token}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pd_wb_resp.status().as_u16(), 200);
+    let pd_wb: serde_json::Value =
+        serde_json::from_slice(&pd_wb_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(pd_wb["ok"], true);
+    assert_eq!(pd_wb["source"], "wayback");
+    assert_eq!(pd_wb["per_zoom"][0]["zoom"], 2);
+    assert_eq!(pd_wb["per_zoom"][0]["dated_tiles"][0]["release_num"], 70001);
+    assert_eq!(pd_wb["per_zoom"][0]["dated_tiles"][0]["source"], "wayback");
+
+    // 19. Aggregated dual-source (`source=all`) on /api/dates and /api/point-dates
+    let dates_all_resp = http
+        .get(format!(
+            "{base}/api/dates?bbox=10,10,80,60&z=2&source=all&token={token}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dates_all_resp.status().as_u16(), 200);
+    let dates_all: serde_json::Value =
+        serde_json::from_slice(&dates_all_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(dates_all["ok"], true);
+    let tl_all = dates_all["timeline"].as_array().unwrap();
+    assert!(tl_all.iter().any(|e| e["source"] == "google"));
+    assert!(tl_all.iter().any(|e| e["source"] == "wayback"));
+
+    let pd_all_resp = http
+        .get(format!(
+            "{base}/api/point-dates?lon=45&lat=45&source=all&min_zoom=2&max_zoom=2&token={token}"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pd_all_resp.status().as_u16(), 200);
+    let pd_all: serde_json::Value =
+        serde_json::from_slice(&pd_all_resp.bytes().await.unwrap()).unwrap();
+    assert_eq!(pd_all["ok"], true);
+    assert_eq!(pd_all["source"], "all");
+    let z2_all_tiles = pd_all["per_zoom"][0]["dated_tiles"].as_array().unwrap();
+    assert!(
+        z2_all_tiles
+            .iter()
+            .any(|r| r["source"] == "google" && r["date"] == "2024-09-01")
+    );
+    assert!(
+        z2_all_tiles
+            .iter()
+            .any(|r| r["source"] == "wayback" && r["release_num"] == 70001)
+    );
+    assert!(
+        z2_all_tiles
+            .iter()
+            .all(|r| r["tile_id"].is_string() && r["tile_bounds"].is_object())
+    );
+
     // Clean shutdown
     let _ = tx_stop.send(());
     srv_handle.await.unwrap();

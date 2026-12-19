@@ -47,7 +47,8 @@ pub async fn run_serve(
     let mut warnings = Vec::new();
     let serve_cache_mode = global.effective_cache_mode(CacheMode::Full);
     // For interactive `gehi serve`, default to 2 persistent HTTP/2 connections (200+ streams,
-    // minimal cold TLS handshakes and idle resets) and min_concurrency=48 unless user overrides.
+    // minimal cold TLS handshakes and idle resets) and min_concurrency=8 (with initial_concurrency=48)
+    // so cold launch stays fast while AIMD can still back off cleanly under 429/403 throttling.
     let mut serve_global = global.clone();
     if serve_global.connections.is_none() {
         serve_global.connections = Some(2);
@@ -55,7 +56,7 @@ pub async fn run_serve(
     if serve_global.min_concurrency.is_none() {
         let default_min = serve_global
             .max_concurrency
-            .map_or(48, |max_c| 48usize.min(max_c));
+            .map_or(8, |max_c| 8usize.min(max_c));
         serve_global.min_concurrency = Some(default_min);
     }
     let mut engine_cfg =

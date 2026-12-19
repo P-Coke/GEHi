@@ -11,10 +11,11 @@ use gehi_core::provider::{
     WAYBACK_MAX_ZOOM, WEB_MERCATOR_MAX_LAT, WaybackTileQuery, aoi_to_xyz_tiles,
 };
 use gehi_core::{
-    Aoi, AvailabilityOptions, BBox, DateMatchPolicy, GehiError, ImagerySource, MAX_LEVEL,
-    PackedDate, XyzOutputFormat, XyzRenderOptions,
+    Aoi, AvailabilityOptions, BBox, DateMatchPolicy, GehiError, ImagerySource, KeyholeTile,
+    MAX_LEVEL, PackedDate, XyzOutputFormat, XyzRenderOptions,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -162,6 +163,8 @@ pub async fn get_dates(
         }
     );
 
+    let mut warnings: Vec<String> = Vec::new();
+    let mut google_err: Option<GehiError> = None;
     let google_val = match google_res {
         Some(Ok(mut avail)) => {
             runtime.dbroot_ready.store(true, Ordering::Relaxed);
@@ -170,18 +173,43 @@ pub async fn get_dates(
             }
             Some(avail)
         }
-        Some(Err(err)) => return Err(ApiError(err)),
+        Some(Err(err)) => {
+            if parsed_source == ImagerySource::All {
+                warnings.push(format!("google: {err}"));
+                google_err = Some(err);
+                None
+            } else {
+                return Err(ApiError(err));
+            }
+        }
         None => None,
     };
 
+    let mut wayback_err: Option<GehiError> = None;
     let wayback_val = match wayback_res {
         Some(Ok(avail)) => {
             runtime.wayback_ready.store(true, Ordering::Relaxed);
             Some(avail)
         }
-        Some(Err(err)) => return Err(ApiError(err)),
+        Some(Err(err)) => {
+            if parsed_source == ImagerySource::All {
+                warnings.push(format!("wayback: {err}"));
+                wayback_err = Some(err);
+                None
+            } else {
+                return Err(ApiError(err));
+            }
+        }
         None => None,
     };
+
+    if parsed_source == ImagerySource::All
+        && google_val.is_none()
+        && wayback_val.is_none()
+        && let Some(err) = google_err.or(wayback_err)
+    {
+        return Err(ApiError(err));
+    }
 
     let mut timeline: Vec<UnifiedTimelineEntry> = Vec::new();
     if let Some(ref g) = google_val {
@@ -202,8 +230,8 @@ pub async fn get_dates(
             timeline.push(UnifiedTimelineEntry {
                 date: d.release_date.to_iso(),
                 source: "wayback".to_owned(),
-                coverage_ratio: 1.0,
-                tile_count: None,
+                coverage_ratio: d.coverage_ratio,
+                tile_count: Some(d.changed_tiles),
                 providers: Vec::new(),
                 release_num: Some(d.release_num),
                 item_title: Some(d.item_title.clone()),
@@ -220,6 +248,360 @@ pub async fn get_dates(
         "timeline": timeline,
         "google": google_val,
         "wayback": wayback_val,
+        "warnings": warnings,
+    })))
+}
+
+const WEBMERCATOR_RES_Z0_256: f64 = 156_543.033_928_040_97;
+
+fn gsd_meters_at_lat(lat_deg: f64, zoom: u8) -> f64 {
+    let clamped_lat = lat_deg.clamp(-WEB_MERCATOR_MAX_LAT, WEB_MERCATOR_MAX_LAT);
+    let cos_lat = clamped_lat.to_radians().cos().abs().max(1e-6);
+    WEBMERCATOR_RES_Z0_256 * cos_lat / (1u64 << zoom) as f64
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PointDatesQueryParams {
+    pub lon: f64,
+    pub lat: f64,
+    pub source: Option<String>,
+    pub min_zoom: Option<u8>,
+    pub max_zoom: Option<u8>,
+    pub fallback: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PointDateRecordJson {
+    pub date: String,
+    pub source: String,
+    pub epoch: Option<u32>,
+    pub provider_id: Option<u32>,
+    pub copyright: Option<String>,
+    pub release_num: Option<u32>,
+    pub tile_id: Option<String>,
+    pub tile_bounds: Option<BBox>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PointZoomSummaryJson {
+    pub zoom: u8,
+    pub gsd_m: f64,
+    pub tile_id: String,
+    pub got_tile_id: Option<String>,
+    pub is_fallback: bool,
+    pub tile_bounds: BBox,
+    pub date_count: usize,
+    pub dates: Vec<String>,
+    pub dated_tiles: Vec<PointDateRecordJson>,
+}
+
+/// `GET /api/point-dates?lon=...&lat=...&source=google|wayback|all&min_zoom=10&max_zoom=20&fallback=0`
+///
+/// Queries historical imagery distribution across a range of zoom levels for a single geographic
+/// point using one deduplicated `qp-*` BFS pass (Google) and/or concurrent `tilemap` probes
+/// (Wayback), issuing zero imagery tile HTTP requests.
+pub async fn get_point_dates(
+    State(state): State<Arc<ServerState>>,
+    Query(q): Query<PointDatesQueryParams>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    state.metrics.api_requests.fetch_add(1, Ordering::Relaxed);
+
+    if !q.lon.is_finite() || !q.lat.is_finite() || q.lon.abs() > 180.0 || q.lat.abs() > 90.0 {
+        return Err(ApiError(GehiError::invalid_input(format!(
+            "Invalid point coordinates: lon={}, lat={}",
+            q.lon, q.lat
+        ))));
+    }
+
+    let raw_src = q
+        .source
+        .as_deref()
+        .unwrap_or("google")
+        .trim()
+        .to_ascii_lowercase();
+    let is_all = matches!(raw_src.as_str(), "all" | "both");
+    let single_source = if is_all {
+        None
+    } else {
+        Some(TileSource::parse_str(&raw_src)?)
+    };
+
+    let want_google = is_all
+        || matches!(
+            single_source,
+            Some(TileSource::Google | TileSource::GoogleDefault)
+        );
+    let want_wayback = is_all || matches!(single_source, Some(TileSource::Wayback));
+
+    let min_zoom = q.min_zoom.unwrap_or(10).min(MAX_LEVEL);
+    let max_cap = if !want_google && want_wayback {
+        WAYBACK_MAX_ZOOM
+    } else {
+        MAX_LEVEL
+    };
+    let max_zoom = q.max_zoom.unwrap_or(20).min(max_cap);
+    if min_zoom > max_zoom {
+        return Err(ApiError(GehiError::invalid_input(format!(
+            "min_zoom ({min_zoom}) cannot exceed max_zoom ({max_zoom})"
+        ))));
+    }
+    let fallback_levels = q.fallback.unwrap_or(0).min(8);
+
+    let runtime = state.runtime();
+    let (google_res, wayback_res) = tokio::join!(
+        async {
+            if !want_google {
+                return None;
+            }
+            Some(
+                runtime
+                    .engine
+                    .query_point(q.lon, q.lat, min_zoom, max_zoom, fallback_levels)
+                    .await,
+            )
+        },
+        async {
+            if !want_wayback {
+                return None;
+            }
+            let wb_max = max_zoom.min(WAYBACK_MAX_ZOOM);
+            if min_zoom > wb_max {
+                return Some(Ok(Vec::new()));
+            }
+            Some(
+                runtime
+                    .wayback
+                    .query_multi_zoom_changes(q.lon, q.lat, min_zoom, wb_max)
+                    .await,
+            )
+        }
+    );
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut google_err: Option<GehiError> = None;
+    let google_ok = match google_res {
+        Some(Ok(res)) => {
+            runtime.dbroot_ready.store(true, Ordering::Relaxed);
+            Some(res)
+        }
+        Some(Err(err)) => {
+            if is_all {
+                warnings.push(format!("google: {err}"));
+                google_err = Some(err);
+                None
+            } else {
+                return Err(ApiError(err));
+            }
+        }
+        None => None,
+    };
+
+    let mut wayback_err: Option<GehiError> = None;
+    let wayback_ok = match wayback_res {
+        Some(Ok(rows)) => {
+            runtime.wayback_ready.store(true, Ordering::Relaxed);
+            Some(rows)
+        }
+        Some(Err(err)) => {
+            if is_all {
+                warnings.push(format!("wayback: {err}"));
+                wayback_err = Some(err);
+                None
+            } else {
+                return Err(ApiError(err));
+            }
+        }
+        None => None,
+    };
+
+    if is_all
+        && google_ok.is_none()
+        && wayback_ok.is_none()
+        && let Some(err) = google_err.or(wayback_err)
+    {
+        return Err(ApiError(err));
+    }
+
+    let mut google_by_zoom: HashMap<u8, PointZoomSummaryJson> = HashMap::new();
+    let mut qp_requests_http = 0u64;
+    let mut qp_cache_hits = 0u64;
+    if let Some(res) = google_ok {
+        qp_requests_http = res.qp_requests_http;
+        qp_cache_hits = res.qp_cache_hits;
+        for item in res.per_zoom {
+            let bounds_tile = item
+                .got_tile_path
+                .as_deref()
+                .and_then(|p| KeyholeTile::from_path(p).ok())
+                .or_else(|| KeyholeTile::from_path(&item.tile_path).ok())
+                .map(|t| t.bounds())
+                .unwrap_or(BBox {
+                    west: q.lon,
+                    south: q.lat,
+                    east: q.lon,
+                    north: q.lat,
+                });
+            let rec_tile_id = item
+                .got_tile_path
+                .clone()
+                .unwrap_or_else(|| item.tile_path.clone());
+            let mut dated_tiles = Vec::with_capacity(item.dated_tiles.len());
+            for rec in &item.dated_tiles {
+                let copyright = if rec.provider != 0 {
+                    runtime.engine.provider_copyright(rec.provider)
+                } else {
+                    None
+                };
+                dated_tiles.push(PointDateRecordJson {
+                    date: rec.packed_date.to_iso(),
+                    source: "google".to_owned(),
+                    epoch: Some(rec.epoch),
+                    provider_id: (rec.provider != 0).then_some(rec.provider),
+                    copyright,
+                    release_num: None,
+                    tile_id: Some(rec_tile_id.clone()),
+                    tile_bounds: Some(bounds_tile),
+                });
+            }
+            google_by_zoom.insert(
+                item.zoom,
+                PointZoomSummaryJson {
+                    zoom: item.zoom,
+                    gsd_m: gsd_meters_at_lat(q.lat, item.zoom),
+                    tile_id: item.tile_path,
+                    got_tile_id: item.got_tile_path,
+                    is_fallback: item.is_fallback,
+                    tile_bounds: bounds_tile,
+                    date_count: item.dates.len(),
+                    dates: item.dates,
+                    dated_tiles,
+                },
+            );
+        }
+    }
+
+    let mut wayback_by_zoom: HashMap<u8, PointZoomSummaryJson> = HashMap::new();
+    if let Some(zoom_results) = wayback_ok {
+        for (z, tile, mut releases) in zoom_results {
+            releases.sort_by(|a, b| {
+                a.release_date
+                    .cmp(&b.release_date)
+                    .then_with(|| a.release_num.cmp(&b.release_num))
+            });
+            let bounds = tile.wgs84_bounds();
+            let tile_id = format!("{}/{}/{}", tile.z, tile.x, tile.y);
+            let mut dates = Vec::with_capacity(releases.len());
+            let mut dated_tiles = Vec::with_capacity(releases.len());
+            for rel in &releases {
+                let iso = rel.release_date.to_iso();
+                dates.push(iso.clone());
+                dated_tiles.push(PointDateRecordJson {
+                    date: iso,
+                    source: "wayback".to_owned(),
+                    epoch: None,
+                    provider_id: None,
+                    copyright: Some(rel.item_title.clone()),
+                    release_num: Some(rel.release_num),
+                    tile_id: Some(tile_id.clone()),
+                    tile_bounds: Some(bounds),
+                });
+            }
+            let has_data = !dated_tiles.is_empty();
+            wayback_by_zoom.insert(
+                z,
+                PointZoomSummaryJson {
+                    zoom: z,
+                    gsd_m: gsd_meters_at_lat(q.lat, z),
+                    tile_id: tile_id.clone(),
+                    got_tile_id: has_data.then_some(tile_id),
+                    is_fallback: false,
+                    tile_bounds: bounds,
+                    date_count: dates.len(),
+                    dates,
+                    dated_tiles,
+                },
+            );
+        }
+    }
+
+    let mut all_dates: BTreeSet<String> = BTreeSet::new();
+    let mut per_zoom: Vec<PointZoomSummaryJson> =
+        Vec::with_capacity((max_zoom - min_zoom + 1) as usize);
+
+    for z in min_zoom..=max_zoom {
+        match (google_by_zoom.remove(&z), wayback_by_zoom.remove(&z)) {
+            (Some(g), None) => {
+                for d in &g.dates {
+                    all_dates.insert(d.clone());
+                }
+                per_zoom.push(g);
+            }
+            (None, Some(w)) => {
+                for d in &w.dates {
+                    all_dates.insert(d.clone());
+                }
+                per_zoom.push(w);
+            }
+            (Some(g), Some(w)) => {
+                let mut merged_records =
+                    Vec::with_capacity(g.dated_tiles.len() + w.dated_tiles.len());
+                merged_records.extend(g.dated_tiles);
+                merged_records.extend(w.dated_tiles);
+                merged_records.sort_by(|a, b| {
+                    a.date
+                        .cmp(&b.date)
+                        .then_with(|| a.source.cmp(&b.source))
+                        .then_with(|| a.release_num.cmp(&b.release_num))
+                });
+                let mut zoom_dates_set: BTreeSet<String> = BTreeSet::new();
+                for rec in &merged_records {
+                    zoom_dates_set.insert(rec.date.clone());
+                    all_dates.insert(rec.date.clone());
+                }
+                let g_native = g.date_count > 0 && !g.is_fallback;
+                let w_native = w.date_count > 0 && !w.is_fallback;
+                let prefer_google = g_native || !w_native;
+                let (tile_id, got_tile_id, tile_bounds) = if prefer_google {
+                    (g.tile_id, g.got_tile_id.or(w.got_tile_id), g.tile_bounds)
+                } else {
+                    (w.tile_id, w.got_tile_id.or(g.got_tile_id), w.tile_bounds)
+                };
+                let is_fallback = !(g_native || w_native) && (g.is_fallback || w.is_fallback);
+                let dates_vec: Vec<String> = zoom_dates_set.into_iter().collect();
+                per_zoom.push(PointZoomSummaryJson {
+                    zoom: z,
+                    gsd_m: gsd_meters_at_lat(q.lat, z),
+                    tile_id,
+                    got_tile_id,
+                    is_fallback,
+                    tile_bounds,
+                    date_count: merged_records.len(),
+                    dates: dates_vec,
+                    dated_tiles: merged_records,
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    let out_source = if is_all {
+        "all"
+    } else {
+        single_source.map(|s| s.as_str()).unwrap_or("google")
+    };
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "source": out_source,
+        "lon": q.lon,
+        "lat": q.lat,
+        "min_zoom": min_zoom,
+        "max_zoom": max_zoom,
+        "all_dates": all_dates.into_iter().collect::<Vec<_>>(),
+        "per_zoom": per_zoom,
+        "qp_requests_http": qp_requests_http,
+        "qp_cache_hits": qp_cache_hits,
+        "warnings": warnings,
     })))
 }
 

@@ -128,6 +128,7 @@ pub fn build_router(state: Arc<ServerState>) -> Router {
         // Interactive metadata, viewport hint, identify, filmstrip, QA overlay, prefetch
         .route("/api/viewport", post(meta::post_viewport))
         .route("/api/dates", get(meta::get_dates))
+        .route("/api/point-dates", get(meta::get_point_dates))
         .route("/api/identify", get(meta::get_identify))
         .route("/api/filmstrip/tile", get(meta::get_filmstrip_tile))
         .route("/api/qa-grid", get(meta::get_qa_grid))

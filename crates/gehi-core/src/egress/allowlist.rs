@@ -214,10 +214,17 @@ fn validate_wayback_maptiles(raw_url: &str, path: &str, query: Option<&str>) -> 
     }
 
     let parts: Vec<&str> = coords_str.split('/').collect();
-    if parts.len() != 4 {
+    if is_tilemap {
+        if parts.len() != 4 && parts.len() != 6 {
+            return Err(reject(
+                raw_url,
+                "wayback tilemap path must have {release}/{z}/{y}/{x} or {release}/{z}/{y}/{x}/{width}/{height}",
+            ));
+        }
+    } else if parts.len() != 4 {
         return Err(reject(
             raw_url,
-            "wayback tile/tilemap path must have {release}/{z}/{y}/{x}",
+            "wayback tile path must have {release}/{z}/{y}/{x}",
         ));
     }
 
@@ -228,6 +235,16 @@ fn validate_wayback_maptiles(raw_url: &str, path: &str, query: Option<&str>) -> 
     }
     validate_non_negative_u32(raw_url, parts[2], "y")?;
     validate_non_negative_u32(raw_url, parts[3], "x")?;
+    if parts.len() == 6 {
+        let w = validate_positive_u32(raw_url, parts[4], "width")?;
+        let h = validate_positive_u32(raw_url, parts[5], "height")?;
+        if w > 64 || h > 64 {
+            return Err(reject(
+                raw_url,
+                "wayback tilemap block width/height out of range (1..=64)",
+            ));
+        }
+    }
     Ok(())
 }
 

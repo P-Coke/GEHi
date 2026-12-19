@@ -631,10 +631,11 @@ impl WaybackClient {
                 .clone()
         };
 
-        let local_changes = self
-            .query_local_changes_for_tile(&releases, tile)
-            .await
-            .unwrap_or_default();
+        let (local_changes_res, point_meta) = tokio::join!(
+            self.query_local_changes_for_tile(&releases, tile),
+            self.query_point_metadata(&release, lon, lat, effective_zoom),
+        );
+        let local_changes = local_changes_res.unwrap_or_default();
         let mut available_dates = BTreeSet::new();
         for rel in &local_changes {
             available_dates.insert(rel.release_date.to_iso());
@@ -643,6 +644,29 @@ impl WaybackClient {
 
         let date_diff_days = target_date.map(|td| signed_days_diff(release.release_date, td));
         let tile_id = format!("{}/{}/{}", tile.z, tile.x, tile.y);
+
+        let copyright = if let Some(meta) = point_meta {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(prov) = meta.provider {
+                parts.push(prov);
+            }
+            if let Some(cap) = meta.capture_date {
+                parts.push(format!("captured {cap}"));
+            }
+            if let Some(res_m) = meta.resolution_m {
+                parts.push(format!("{res_m:.2}m"));
+            }
+            if let Some(acc_m) = meta.accuracy_m {
+                parts.push(format!("acc {acc_m:.1}m"));
+            }
+            if parts.is_empty() {
+                format!("Esri World Imagery Wayback ({})", release.item_title)
+            } else {
+                parts.join(" | ")
+            }
+        } else {
+            format!("Esri World Imagery Wayback ({})", release.item_title)
+        };
 
         Ok(TileIdentifyReport {
             source: "wayback".to_owned(),
@@ -663,10 +687,7 @@ impl WaybackClient {
             date_diff_days,
             epoch: None,
             provider_id: None,
-            copyright: Some(format!(
-                "Esri World Imagery Wayback ({})",
-                release.item_title
-            )),
+            copyright: Some(copyright),
             release_num: Some(release.release_num),
             item_title: Some(release.item_title),
             tile_bounds: tile.wgs84_bounds(),

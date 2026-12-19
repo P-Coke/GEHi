@@ -62,9 +62,12 @@ pub(super) const WAYBACK_CONFIG_CACHE_KEY: &str = "wayback:config";
 pub(super) const MAX_ENUMERATED_WAYBACK_TILES: u64 = 5_000_000;
 pub(super) const DEFAULT_DEFLATE_LEVEL: u32 = 2;
 pub(super) const MAX_AOI_SAMPLE_TILES: usize = 9;
-pub(super) const MAX_CONCURRENT_TILEMAP_PROBES: usize = 4;
+pub(super) const MAX_CONCURRENT_TILEMAP_PROBES: usize = 16;
 pub(super) const PARALLEL_SKIP_CHAIN_MIN_RELEASES: usize = 9;
 pub(super) const PARALLEL_SKIP_CHAIN_MAX_SEGMENTS: usize = 6;
+pub(super) const MAX_TILEMAP_BLOCK_DIM: u32 = 32;
+pub(super) const MAX_AOI_TILEMAP_BLOCKS: usize = 4;
+pub(super) const ARCGIS_BUNDLE_SIZE: u32 = 128;
 
 /// Supported GeoTIFF coordinate reference systems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -163,6 +166,19 @@ impl WaybackTile {
     pub fn wgs84_bounds(self) -> BBox {
         xyz_to_wgs84_bounds(self)
     }
+}
+
+/// Real satellite acquisition metadata queried from a Wayback release's `metadataLayerUrl`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WaybackPointMetadata {
+    /// Actual satellite capture date (`SRC_DATE` / `SRC_DATE2`), distinct from Wayback release date.
+    pub capture_date: Option<String>,
+    /// Imagery product / provider / sensor label (e.g. `"Vantor / Vivid Advanced (LG06)"`).
+    pub provider: Option<String>,
+    /// Native sensor ground resolution in meters (`SRC_RES`).
+    pub resolution_m: Option<f64>,
+    /// Horizontal positional accuracy in meters (`SRC_ACC`).
+    pub accuracy_m: Option<f64>,
 }
 
 /// Per-release availability summary over an AOI from deduplicated `tilemap` change-detection.
