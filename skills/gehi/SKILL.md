@@ -10,7 +10,7 @@ license: MIT
 compatibility: CLI-first (`gehi` binary via scripts/ensure_gehi.py); Python wheel on demand.
 metadata:
   author: P-Coke
-  version: "1.1"
+  version: "1.2"
   repository: https://github.com/P-Coke/GEHi
 ---
 

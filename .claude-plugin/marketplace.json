@@ -5,14 +5,14 @@
   },
   "metadata": {
     "description": "GEHi AI Agent Skill for Google Earth & Esri Wayback Historical Imagery",
-    "version": "1.1.0"
+    "version": "1.2.0"
   },
   "plugins": [
     {
       "name": "gehi",
       "source": "./",
       "description": "Query and download Google Earth & Esri Wayback historical satellite imagery (GeoTIFF/COG/GPKG/MBTiles/STAC) via GEHi CLI or Python SDK.",
-      "version": "1.1.0",
+      "version": "1.2.0",
       "license": "MIT",
       "skills": [
         "./skills/gehi"

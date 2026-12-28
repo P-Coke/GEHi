@@ -1,6 +1,6 @@
 {
   "name": "gehi",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Query and download Google Earth & Esri Wayback historical satellite imagery (GeoTIFF/COG/GPKG/MBTiles/STAC) via GEHi CLI or Python SDK.",
   "author": {
     "name": "P-Coke"

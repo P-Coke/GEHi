@@ -1,4 +1,4 @@
-# GEHi v1.1 Python SDK Cheat Sheet
+# GEHi v1.2 Python SDK Cheat Sheet
 
 Native PyO3 (`abi3-py39`) wheel exposing `gehi.Client`, multi-format vector readers, STAC 1.0.0 export, offline Keyhole math, NumPy zero-copy arrays, and typed exceptions (`python/gehi/_gehi.pyi`).
 

@@ -1,4 +1,4 @@
-# GEHi v1.1 Troubleshooting & Error Recovery
+# GEHi v1.2 Troubleshooting & Error Recovery
 
 On failure, `gehi` outputs `ok: false` on stdout with `error: {code, message, retryable, hint, details}` and exits with a deterministic code. Always read `error.hint` and `error.details` before acting.
 

@@ -2,6 +2,34 @@
 
 All notable changes to **GEHi** are documented in this file.
 
+## [1.2.0] - 2026-12-28
+
+### Added
+- **Interactive Local Tile & Control-Plane Server (`gehi-server` / `gehi serve`)**:
+  - Added native OGC **WMTS 1.0.0** (`GET /wmts/{source}/{date}/WMTSCapabilities.xml` with `GoogleMapsCompatible512` 96 DPI and `GoogleMapsCompatible` 256px matrix sets) and XYZ tile endpoints (`/tiles/{source}/{date}/{z}/{x}/{y}.{auto|jpg|png}?tile_size=256|512`) powered by TurboJPEG SIMD, Single-Flight L1 cache, Center-First `PriorityGate` (`POST /api/viewport`), and joint-BFS spiral `POST /api/prefetch`.
+  - Added interactive metadata and async job endpoints: `GET /api/dates` (`source=google|wayback|all` with unilateral fault tolerance), `GET /api/point-dates` (cross-zoom point distribution), `GET /api/identify`, `GET /api/qa-grid`, `GET /api/filmstrip/tile`, `POST /api/plan`, `POST /api/jobs/{download|catalog|batch}` (32 MiB body limit, SSE with Lagged terminal recovery, `DELETE` cancel, STAC 1.0.0 & COG compression preservation), `GET /api/metrics`, `POST /api/config`, and `POST /api/cache/clear`.
+  - Hardened loopback security (token auth by default, non-loopback `--no-auth` fail-fast guard, loopback-only CORS).
+- **QGIS 3.40–4.0+ Plugin (`qgis/gehi_qgis/`)**:
+  - Zero third-party Python dependencies, Qt5 & Qt6 compatible (`supportsQt6=True`), 100% QGIS native palette styling, and full `zh_CN` / English i18n.
+  - Floating/dockable Plan A desktop timeline HUD with edge-follow window, 5-year grouped date selector, Google + Esri aggregated timeline, render-gated timelapse playback, zoom lock (`delta <= 2`) with latitude-corrected GSD display, snapshot layers, and `.qgz` project auto-reconnect.
+  - A/B swipe & blink comparison (`SwipeController`), Tile QA Grid memory vector overlay, Tile Identify probe with Point Filmstrip and expandable two-level multi-zoom metadata tree.
+  - Built-in quick export dialog, 3-tab settings & live diagnostics dialog, SHA-256 verified binary auto-downloader (GitHub Releases + custom mirror), and **4 QGIS Processing Toolbox algorithms** (`download`, `catalog`, `batch`, `qa_grid`).
+  - Added `scripts/package_qgis_plugin.py` producing clean `gehi_qgis-<version>.zip`, `plugins.xml`, and Windows/macOS offline all-in-one bundles.
+- **Python SDK (`gehi-py`) Interactive APIs & Shared Runtime**:
+  - Shared a single `EgressPool` and `CacheManager` between Google Earth and Esri Wayback inside `gehi.Client` to eliminate duplicate SQLite WAL writers.
+  - Exposed `client.identify_point`, `client.inspect_viewport`, `client.render_point_patch`, and `tile_size=512` / `output_format` / `jpeg_quality` on `client.render_xyz_tile`.
+
+### Performance & Reliability
+- **Esri Wayback Deep Optimization**:
+  - Upgraded Wayback AOI discovery (`dates` / `catalog`) to 2D bundle-aligned `tilemap` block probing with real viewport `coverage_ratio`, automatic 1×1 fallback, whole-tile change caching, and empty-zoom pruning.
+  - Enriched Wayback `identify` responses with real satellite capture date (`SRC_DATE`), sensor/provider (`NICE_DESC`/`NICE_NAME`), resolution (`SRC_RES`), and accuracy (`SRC_ACC`) via `metadataLayerUrl`.
+  - Upgraded Wayback GeoTIFF downloads to uncapped AIMD/BBR cross-row sliding-window streaming with cross-release JPEG cache deduplication and background prewarm (`wayback.maptiles.arcgis.com`).
+- **Release Binary Size & CI Speed**:
+  - Slimmed `gehi-cli` release binary via tiered LTO/optimization (`[profile.release-cli]` with `opt-level = "s"` on cold Rust crates and `opt-level = 3` on hot/native `-sys` crates).
+  - Upgraded `.github/workflows/release.yml` with deterministic Git-tree Rust source hashing (`RUST_HASHES.json`) to automatically skip CLI/wheel rebuilds on plugin/docs-only releases, plus automated QGIS plugin ZIP, `plugins.xml`, and Windows/macOS offline bundle publishing.
+- **QGIS Stability Fixes**:
+  - Forced `NoProxy` on all local `127.0.0.1` loopback control-plane clients, deferred `removeMapLayer` out of `QgsMapCanvas.renderComplete`, switched Swipe cleanup to non-blocking cancellation, fixed first-load HUD crowding across viewport widths, and added macOS automatic `+x` permission restoration for ZIP-installed binaries.
+
 ## [1.1.0] - 2026-12-12
 
 ### Added

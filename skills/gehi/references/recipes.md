@@ -1,4 +1,4 @@
-# GEHi v1.1 CLI Recipes
+# GEHi v1.2 CLI Recipes
 
 All commands accept global flags before or after the subcommand. AOI subcommands require **exactly one** of `--bbox W,S,E,N`, `--aoi <FILE>`, or `--wkt "<WKT>"`.
 
