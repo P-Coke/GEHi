@@ -7,6 +7,7 @@ import datetime
 import http.server
 import io
 import json
+import re
 import sqlite3
 import struct
 import tempfile
@@ -879,7 +880,14 @@ class _MockWaybackServer:
 
 class TestV02DefaultsAndConfig(unittest.TestCase):
     def test_version_and_unified_client_knobs(self) -> None:
-        self.assertEqual(gehi.__version__, "1.1.0")
+        pyproj = Path(__file__).resolve().parents[2] / "pyproject.toml"
+        if pyproj.is_file():
+            m = re.search(r'(?ms)^\[project\].*?^version\s*=\s*"([^"]+)"', pyproj.read_text(encoding="utf-8"))
+            self.assertIsNotNone(m)
+            assert m is not None
+            self.assertEqual(gehi.__version__, m.group(1))
+        else:
+            self.assertRegex(gehi.__version__, r"^\d+\.\d+\.\d+")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             proxy_txt = tmp_path / "proxies.txt"

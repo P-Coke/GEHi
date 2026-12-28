@@ -31,6 +31,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - name: Compute deterministic Git-tree hashes and compare with latest release
         id: hashes
         shell: bash
@@ -40,8 +44,68 @@ jobs:
         run: |
           set -euo pipefail
 
-          CLI_HASH=$(git ls-tree -r HEAD -- Cargo.toml Cargo.lock crates/gehi-core crates/gehi-server crates/gehi-cli | LC_ALL=C sort | sha256sum | awk '{print $1}')
-          PY_HASH=$(git ls-tree -r HEAD -- Cargo.toml Cargo.lock pyproject.toml crates/gehi-core crates/gehi-py python/gehi | LC_ALL=C sort | sha256sum | awk '{print $1}')
+          read -r CLI_HASH PY_HASH < <(python - <<'PY'
+          import hashlib, pathlib, re, subprocess
+
+          WORKSPACE_CRATES = {"gehi-core", "gehi-server", "gehi-cli", "gehi-py"}
+
+          def norm_cargo_toml(text: str) -> str:
+              return re.sub(
+                  r'(?ms)(^\[workspace\.package\].*?^version\s*=\s*")[^"]+(")',
+                  r'\1<WORKSPACE_VERSION>\2',
+                  text,
+                  count=1,
+              )
+
+          def norm_pyproject(text: str) -> str:
+              return re.sub(
+                  r'(?ms)(^\[project\].*?^version\s*=\s*")[^"]+(")',
+                  r'\1<WORKSPACE_VERSION>\2',
+                  text,
+                  count=1,
+              )
+
+          def norm_cargo_lock(text: str) -> str:
+              blocks = text.split("\n[[package]]\n")
+              out = [blocks[0]]
+              for blk in blocks[1:]:
+                  m = re.search(r'(?m)^name\s*=\s*"([^"]+)"', blk)
+                  if m and m.group(1) in WORKSPACE_CRATES:
+                      blk = re.sub(r'(?m)^version\s*=\s*"[^"]+"', 'version = "<WORKSPACE_VERSION>"', blk, count=1)
+                  out.append(blk)
+              return "\n[[package]]\n".join(out)
+
+          def tree_hash(paths: list[str]) -> str:
+              h = hashlib.sha256()
+              tree_out = subprocess.check_output(["git", "ls-tree", "-r", "HEAD", "--", *paths], text=True)
+              for line in sorted(tree_out.splitlines()):
+                  h.update(line.encode("utf-8") + b"\n")
+              return h.hexdigest()
+
+          def combined_hash(tree_paths: list[str], extra_files: list[tuple[str, str]]) -> str:
+              h = hashlib.sha256()
+              h.update(tree_hash(tree_paths).encode("ascii") + b"\n")
+              for name, content in extra_files:
+                  h.update(f"FILE:{name}\n".encode("utf-8"))
+                  h.update(content.encode("utf-8"))
+                  h.update(b"\n")
+              return h.hexdigest()
+
+          cargo_toml = norm_cargo_toml(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_lock = norm_cargo_lock(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          pyproject = norm_pyproject(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+
+          cli_hash = combined_hash(
+              ["crates/gehi-core", "crates/gehi-server", "crates/gehi-cli"],
+              [("Cargo.toml", cargo_toml), ("Cargo.lock", cargo_lock)],
+          )
+          py_hash = combined_hash(
+              ["crates/gehi-core", "crates/gehi-py", "python/gehi"],
+              [("Cargo.toml", cargo_toml), ("Cargo.lock", cargo_lock), ("pyproject.toml", pyproject)],
+          )
+          print(cli_hash, py_hash)
+          PY
+          )
 
           echo "Current cli_hash: ${CLI_HASH}"
           echo "Current py_hash:  ${PY_HASH}"
