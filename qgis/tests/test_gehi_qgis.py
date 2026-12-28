@@ -698,9 +698,10 @@ class TestHudDockLifecycleAndLiveServer(unittest.TestCase):
             state.set_canvas_center_lat(39.91)
             hud = TimelineHud(state, canvas=None)
 
-            # Verify QGraphicsOpacityEffect is completely removed (runtime & AST) and track >= 360px
+            # Verify QGraphicsOpacityEffect is completely removed (runtime & AST) and track sizeHint >= 360px
             self.assertIsNone(hud.graphicsEffect())
-            self.assertGreaterEqual(hud.dial.minimumWidth(), 360)
+            self.assertGreaterEqual(hud.dial.sizeHint().width(), 360)
+            self.assertGreaterEqual(hud.dial.minimumWidth(), 120)
             hud_tree = ast.parse(
                 (PLUGIN_DIR / "ui" / "timeline_hud.py").read_text(encoding="utf-8")
             )
@@ -1227,6 +1228,71 @@ class TestPhase2BFeatures(unittest.TestCase):
                     qs.remove(k)
                 else:
                     qs.setValue(k, v)
+
+    def test_first_load_hud_zero_overlap_across_viewport_widths(self) -> None:
+        """Regression test: first-load floating HUD never squeezes or overlaps child controls."""
+        from gehi_qgis.core.state import PluginState
+        from gehi_qgis.ui.timeline_hud import TimelineHud
+        from qgis.gui import QgsMapCanvas
+        from qgis.PyQt.QtCore import QCoreApplication, QSettings
+
+        qs = QSettings()
+        saved_w = qs.value("gehi/hud_width", None)
+        saved_docked = qs.value("gehi/hud_docked", None)
+        qs.remove("gehi/hud_width")
+        qs.setValue("gehi/hud_docked", False)
+        canvas = QgsMapCanvas()
+        try:
+            for vp_w in (760, 800, 900, 1050, 1280, 1600):
+                canvas.resize(vp_w, 720)
+                canvas.viewport().resize(vp_w, 720)
+                QCoreApplication.processEvents()
+
+                state = PluginState()
+                hud = TimelineHud(state, canvas, parent=canvas.viewport())
+                hud.position_floating()
+                hud.show()
+                QCoreApplication.processEvents()
+
+                lay = hud.layout()
+                assert lay is not None
+                geoms = []
+                for idx in range(lay.count()):
+                    w = lay.itemAt(idx).widget()
+                    if w is not None and w.isVisible():
+                        geoms.append((w.__class__.__name__, w.geometry()))
+
+                for (name_a, ra), (name_b, rb) in zip(geoms, geoms[1:]):
+                    self.assertLess(
+                        ra.right(),
+                        rb.x(),
+                        f"Overlap at vp_w={vp_w}: {name_a}({ra.x()}..{ra.right()}) vs {name_b}({rb.x()}..{rb.right()})",
+                    )
+                    self.assertLessEqual(
+                        rb.right(),
+                        hud.width(),
+                        f"Clipped at vp_w={vp_w}: {name_b} right={rb.right()} > hud.width()={hud.width()}",
+                    )
+                if vp_w >= 1280:
+                    self.assertGreaterEqual(hud.dial.width(), 120)
+
+                hud.cleanup()
+                hud.hide()
+                hud.setParent(None)
+                hud.deleteLater()
+                QCoreApplication.processEvents()
+        finally:
+            canvas.hide()
+            canvas.deleteLater()
+            QCoreApplication.processEvents()
+            if saved_w is None:
+                qs.remove("gehi/hud_width")
+            else:
+                qs.setValue("gehi/hud_width", saved_w)
+            if saved_docked is None:
+                qs.remove("gehi/hud_docked")
+            else:
+                qs.setValue("gehi/hud_docked", saved_docked)
 
     def test_binary_downloader_settings_and_export_dialogs(self) -> None:
         import tempfile

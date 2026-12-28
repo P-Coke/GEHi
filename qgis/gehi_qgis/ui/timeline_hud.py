@@ -325,7 +325,7 @@ class PrecisionDateDial(QWidget):
         self.setFocusPolicy(FocusPolicy.ClickFocus)
         self.setContextMenuPolicy(ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self._show_dial_context_menu)
-        self.setMinimumWidth(360)
+        self.setMinimumWidth(120)
         self.sync_font_metrics()
         self.setSizePolicy(make_size_policy(SizePolicy.Expanding, SizePolicy.Fixed))
 
@@ -342,6 +342,12 @@ class PrecisionDateDial(QWidget):
         self._snap_anim.setDuration(_SNAP_ANIM_MS)
         self._snap_anim.setEasingCurve(EasingCurveType.OutCubic)
         self._snap_anim.valueChanged.connect(self._on_snap_anim_value)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return QSize(120, self.height())
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return QSize(360, self.height())
 
     def sync_font_metrics(self) -> None:
         """Adapts dial height dynamically to current system font / Windows HiDPI scaling."""
@@ -1274,6 +1280,12 @@ class TimelineHud(QFrame):
         self._play_watchdog.setInterval(4000)
         self._play_watchdog.timeout.connect(self._on_timelapse_watchdog)
 
+        # Post-show relayout timer ensures first-show Qt style polish never leaves controls cramped
+        self._post_show_timer = QTimer(self)
+        self._post_show_timer.setSingleShot(True)
+        self._post_show_timer.setInterval(0)
+        self._post_show_timer.timeout.connect(self._on_post_show_relayout)
+
         self._build_ui()
         self._connect_state()
         self._sync_control_metrics()
@@ -1282,16 +1294,19 @@ class TimelineHud(QFrame):
 
         if self._viewport is not None:
             self._viewport.installEventFilter(self)
+            if not self._docked:
+                self.position_floating()
 
     def _build_ui(self) -> None:
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 5, 8, 5)
         layout.setSpacing(5)
 
-        # 1. Source selector (fixed-min-width data-state label)
+        # 1. Source selector (fixed-width data-state label prevents first-load layout overflow)
         self._source_combo = QComboBox(self)
         self._source_combo.setFocusPolicy(FocusPolicy.ClickFocus)
         self._source_combo.setSizeAdjustPolicy(ComboSizeAdjustPolicy.AdjustToContents)
+        self._source_combo.setSizePolicy(make_size_policy(SizePolicy.Fixed, SizePolicy.Fixed))
         self._populate_source_combo()
         self._source_combo.currentIndexChanged.connect(self._on_source_combo_changed)
         layout.addWidget(self._source_combo, 0, Align.VCenter)
@@ -1439,15 +1454,21 @@ class TimelineHud(QFrame):
         sep.setFixedHeight(20)
         return sep
 
-    def _sync_control_metrics(self) -> None:
-        """Computes font/DPI-aware heights and fixed anti-jitter control widths."""
+    def _sync_control_metrics(self, max_hud_width: int | None = None) -> None:
+        """Computes font/DPI-aware heights and fixed anti-jitter control widths.
+
+        When `max_hud_width` is given and narrower than the natural sum of controls
+        (e.g. narrow canvas with multiple QGIS docks open or high-DPI scaling),
+        proportionally trims flexible pill/combo/dial minimums so QHBoxLayout never
+        overflows or overlaps sibling widgets.
+        """
         app_font = QApplication.font()
         base_fm = QFontMetrics(app_font)
         fm_h = base_fm.height()
 
         self._slider.sync_font_metrics()
         btn_sz = max(26, fm_h + 10)
-        for btn in (
+        icon_btns = (
             self._prev_btn,
             self._next_btn,
             self._play_btn,
@@ -1456,10 +1477,11 @@ class TimelineHud(QFrame):
             self._pin_btn,
             self._menu_btn,
             self._close_btn,
-        ):
+        )
+        for btn in icon_btns:
             btn.setFixedSize(btn_sz, btn_sz)
 
-        # Lock date pill width against widest ISO date + dual-source tag / Latest label
+        # Natural anti-jitter widths for data-state controls
         date_font = monospace_font(app_font, 0)
         self._date_btn.setFont(date_font)
         date_fm = QFontMetrics(date_font)
@@ -1467,10 +1489,7 @@ class TimelineHud(QFrame):
             date_fm.horizontalAdvance("2024-12-31 G"),
             date_fm.horizontalAdvance(tr("Latest")),
         ) + 22
-        self._date_btn.setFixedWidth(date_w)
-        self._date_btn.setMinimumHeight(btn_sz)
 
-        # Lock zoom-lock pill width against widest "Z20*" / "Auto" + 16px icon
         lock_font = monospace_font(app_font, -1)
         self._lock_btn.setFont(lock_font)
         lock_fm = QFontMetrics(lock_font)
@@ -1480,12 +1499,9 @@ class TimelineHud(QFrame):
                 lock_fm.horizontalAdvance(tr("Auto")),
             )
             + 16
-            + 20
+            + 26
         )
-        self._lock_btn.setFixedWidth(lock_w)
-        self._lock_btn.setMinimumHeight(btn_sz)
 
-        # Lock source combo minimum width against widest source label
         combo_fm = QFontMetrics(self._source_combo.font())
         source_labels = (
             tr("Google Historical"),
@@ -1494,8 +1510,48 @@ class TimelineHud(QFrame):
             tr("Google Latest"),
         )
         combo_w = max(combo_fm.horizontalAdvance(lbl) for lbl in source_labels) + 34
-        self._source_combo.setMinimumWidth(combo_w)
-        self._source_combo.setMinimumHeight(btn_sz)
+
+        dial_min_w = 120
+
+        # Mathematical no-overlap budget guard when constrained by viewport width
+        if max_hud_width is not None and max_hud_width > 0:
+            # 13 widgets => 12 gaps of 5px + 16px horizontal margins + 3px separator + 4px frame
+            chrome_w = 16 + 12 * 5 + 3 + 4 + len(icon_btns) * btn_sz
+            avail = max(240, int(max_hud_width) - chrome_w)
+            needed = combo_w + date_w + lock_w + dial_min_w
+            if needed > avail:
+                excess = needed - avail
+                # First allow dial minimum to compress down to 80px
+                trim_dial = min(excess, dial_min_w - 80)
+                dial_min_w -= trim_dial
+                excess -= trim_dial
+                # Then proportionally trim combo/date/lock pills down to readable floors
+                if excess > 0:
+                    floors = (84, 78, 56)
+                    cur = [combo_w, date_w, lock_w]
+                    slack = [max(0, c - f) for c, f in zip(cur, floors)]
+                    total_slack = sum(slack)
+                    if total_slack > 0:
+                        for i in range(3):
+                            cut = min(slack[i], int(round(excess * slack[i] / total_slack)))
+                            cur[i] -= cut
+                        # Handle rounding remainder
+                        rem = (sum(cur) + dial_min_w) - avail
+                        for i in range(3):
+                            if rem <= 0:
+                                break
+                            extra = min(rem, max(0, cur[i] - floors[i]))
+                            cur[i] -= extra
+                            rem -= extra
+                        combo_w, date_w, lock_w = cur
+
+        self._slider.setMinimumWidth(dial_min_w)
+        self._date_btn.setFixedWidth(date_w)
+        self._date_btn.setMinimumHeight(btn_sz)
+        self._lock_btn.setFixedWidth(lock_w)
+        self._lock_btn.setMinimumHeight(btn_sz)
+        self._source_combo.setFixedWidth(combo_w)
+        self._source_combo.setFixedHeight(btn_sz)
 
         # Flexible DPI-safe minimum height instead of hardcoded 44px
         self.setMinimumHeight(self._slider.height() + 10)
@@ -1543,11 +1599,30 @@ class TimelineHud(QFrame):
     def cleanup(self) -> None:
         self.set_playing(False)
         self._step_timer.stop()
+        self._post_show_timer.stop()
         if self._viewport is not None:
             try:
                 self._viewport.removeEventFilter(self)
             except Exception:
                 pass
+
+    def sync_layout_now(self) -> None:
+        """Forces Qt style polish, refreshes font metrics, and activates the HUD layout."""
+        self.ensurePolished()
+        self._sync_control_metrics()
+        lay = self.layout()
+        if lay is not None:
+            lay.invalidate()
+            lay.activate()
+        self.updateGeometry()
+
+    def _on_post_show_relayout(self) -> None:
+        if not self.isVisible():
+            return
+        if self._docked:
+            self.sync_layout_now()
+        else:
+            self.position_floating()
 
     @property
     def is_docked(self) -> bool:
@@ -1653,16 +1728,31 @@ class TimelineHud(QFrame):
         """Restores saved floating width & position, defaulting to wide ~62% viewport at top-left."""
         if self._docked or self._viewport is None:
             return
-        self._sync_control_metrics()
-        hint = self.sizeHint()
+        self.ensurePolished()
         vp_w = self._viewport.width()
+        max_avail_w = max(480, vp_w - 2 * _HUD_MARGIN)
+        self._sync_control_metrics(max_hud_width=max_avail_w)
+        lay = self.layout()
+        if lay is not None:
+            lay.invalidate()
+
+        min_hint = self.minimumSizeHint()
+        lay_min = lay.minimumSize() if lay is not None else min_hint
+        min_needed_w = max(min_hint.width(), lay_min.width())
+        min_needed_h = max(self.minimumHeight(), min_hint.height(), lay_min.height())
+
         settings = QSettings()
         saved_w_raw = settings.value("gehi/hud_width", None)
         saved_w = int(saved_w_raw) if saved_w_raw is not None else None
 
-        target_w = compute_floating_hud_width(vp_w, saved_width=saved_w, min_hint_width=hint.width())
-        target_h = max(self.minimumHeight(), hint.height())
-        self.resize(target_w, target_h)
+        target_w = compute_floating_hud_width(
+            vp_w, saved_width=saved_w, min_hint_width=min_needed_w
+        )
+        # Ensure floating minimumWidth never forces layout narrower than actual non-overlapping need
+        self.setMinimumWidth(min(target_w, min_needed_w))
+        self.resize(target_w, min_needed_h)
+        if lay is not None:
+            lay.activate()
 
         saved_x = settings.value("gehi/hud_pos_x", None)
         saved_y = settings.value("gehi/hud_pos_y", None)
@@ -2139,9 +2229,12 @@ class TimelineHud(QFrame):
             dx = event_global_pos(event).x() - self._resize_start_global_x
             vp_w = self._viewport.width() if self._viewport is not None else 1400
             max_w = max(640, vp_w - self.x() - _HUD_MARGIN)
-            min_w = min(max_w, max(640, self.minimumWidth()))
+            min_w = min(max_w, max(640, self.minimumSizeHint().width(), self.minimumWidth()))
             new_w = max(min_w, min(max_w, self._resize_start_width + dx))
             self.resize(new_w, self.height())
+            lay = self.layout()
+            if lay is not None:
+                lay.activate()
             event.accept()
             return
 
@@ -2176,6 +2269,11 @@ class TimelineHud(QFrame):
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def showEvent(self, event: Any) -> None:  # noqa: N802
+        super().showEvent(event)
+        # Defer one event-loop tick so post-polish stylesheet & DPI metrics settle cleanly
+        self._post_show_timer.start(0)
 
     def enterEvent(self, event: Any) -> None:  # noqa: N802
         if not self._hovered:

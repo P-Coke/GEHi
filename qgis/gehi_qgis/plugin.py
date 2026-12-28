@@ -372,6 +372,8 @@ class GehiPlugin(QObject):
             self._dock_host_layout.addWidget(self.hud)
         if is_qt_alive(self._dock_widget_action):
             self._dock_widget_action.setVisible(True)
+        self.hud.sync_layout_now()
+        self._dock_host_layout.activate()
         self._dock_host.updateGeometry()
         self.dock_toolbar.updateGeometry()
         self._dock_host.show()
@@ -411,6 +413,8 @@ class GehiPlugin(QObject):
                 self._dock_host_layout.removeWidget(hud)
             if hud.parent() is not self.iface.mapCanvas().viewport():
                 hud.setParent(self.iface.mapCanvas().viewport())
+            # Position & size BEFORE first show to prevent cramped first-frame layout flash
+            hud.position_floating()
             hud.show()
             hud.position_floating()
         self.state.set_hud_visible(True)
