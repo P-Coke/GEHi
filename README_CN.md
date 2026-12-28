@@ -32,13 +32,23 @@ python <installed-skill-dir>/scripts/ensure_gehi.py --install cli
 
 ## 2. QGIS 插件
 
-面向 **QGIS 3.40–4.0+** 的交互式历史影像插件（`qgis/gehi_qgis/`，兼容 Qt5 / Qt6，零第三方 Python 依赖）：
+面向 **QGIS 3.40–4.0+** 的交互式历史影像浏览与导出插件（`qgis/gehi_qgis/`，兼容 Qt5 / Qt6，零第三方 Python 依赖）：
 
-- 支持悬浮/停靠时间轴，支持 Google Earth、Esri Wayback 及双源聚合切换
-- 支持尺度锁定、平滑切期、当前期快照固化及 `.qgz` 工程自动重连
+- 支持悬浮/停靠双源时间轴（Google Earth、Esri Wayback 及聚合模式）、自动轮播与尺度锁定
+- 支持 A/B 卷帘与闪烁对比、瓦片质检网格（QA Grid）叠加、当前期快照固化及 `.qgz` 工程自动重连
 - 支持画布点位瓦片识别（Identify）、历史缩略图胶片条与多层级元数据展开树
+- 内置快捷导出弹窗、网络/缓存诊断设置面板及 4 个 Processing 处理工具箱算法（`download`、`catalog`、`batch`、`qa_grid`）
 
-将 `qgis/gehi_qgis` 复制或软链接至 QGIS 插件目录，在插件管理器中启用 **GEHi Historical Imagery** 即可使用（自动探测 `PATH` 或本地编译的 `gehi` 二进制）。
+**安装方式（任选其一）：**
+
+1. **自定义插件仓库（推荐，支持一键更新）**：在 QGIS 打开 **插件 → 管理并安装插件 → 设置 → 添加**，填入仓库地址：
+   ```text
+   https://github.com/P-Coke/GEHi/releases/latest/download/plugins.xml
+   ```
+   随后在插件列表中搜索安装 **GEHi Historical Imagery**。
+2. **从 ZIP 安装**：前往 [GitHub Releases](https://github.com/P-Coke/GEHi/releases) 下载 `gehi_qgis-<version>.zip`，在 QGIS 中选择 **插件 → 管理并安装插件 → 从 ZIP 安装**。
+
+安装后点击工具栏 GEHi 图标或按 `Ctrl+Alt+G` 即可启动；若本机尚未安装 `gehi` 命令行程序，首次启动时插件会引导自动下载并校验安装。
 
 ## 3. 命令行工具 CLI
 

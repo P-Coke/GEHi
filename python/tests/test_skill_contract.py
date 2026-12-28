@@ -159,6 +159,16 @@ class TestSkillProgressiveContract(unittest.TestCase):
             "Cargo.toml and marketplace.json plugins[0].version diverged",
         )
 
+        qgis_meta = (REPO_ROOT / "qgis" / "gehi_qgis" / "metadata.txt").read_text(encoding="utf-8")
+        qgis_m = re.search(r"(?m)^version\s*=\s*([^\r\n]+)$", qgis_meta)
+        self.assertIsNotNone(qgis_m, "Missing version in qgis/gehi_qgis/metadata.txt")
+        assert qgis_m is not None
+        self.assertEqual(
+            cargo_ver,
+            qgis_m.group(1).strip(),
+            "Cargo.toml and qgis/gehi_qgis/metadata.txt versions diverged",
+        )
+
     def test_assets_templates_match_real_gehi_schemas(self) -> None:
         # 1. SelectionRule JSON templates
         yearly = json.loads((ASSETS_DIR / "rules_yearly.json").read_text(encoding="utf-8"))

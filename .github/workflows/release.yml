@@ -154,9 +154,37 @@ jobs:
           name: sdist
           path: dist/*.tar.gz
 
+  qgis-plugin:
+    name: QGIS Plugin Package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Package QGIS plugin ZIP and repository plugins.xml
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          else
+            BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/latest/download"
+          fi
+          python scripts/package_qgis_plugin.py \
+            --plugin-dir qgis/gehi_qgis \
+            --out-dir qgis-dist \
+            --download-base-url "${BASE_URL}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qgis-plugin
+          path: qgis-dist/*
+
   publish-release:
     name: Create GitHub Release
-    needs: [cli-binaries, python-wheels, sdist]
+    needs: [cli-binaries, python-wheels, sdist, qgis-plugin]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     steps:

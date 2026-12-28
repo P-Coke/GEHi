@@ -32,13 +32,23 @@ python <installed-skill-dir>/scripts/ensure_gehi.py --install cli
 
 ## 2. QGIS Plugin
 
-Interactive historical imagery browser for **QGIS 3.40–4.0+** (`qgis/gehi_qgis/`, Qt5 & Qt6 compatible, zero third-party Python dependencies):
+Interactive historical imagery browser and exporter for **QGIS 3.40–4.0+** (`qgis/gehi_qgis/`, Qt5 & Qt6 compatible, zero third-party Python dependencies):
 
-- Floating or docked timeline HUD with Google Earth, Esri Wayback, and dual-source aggregated timelines
-- Zoom-level lock, smooth date switching, snapshot layers, and project (`.qgz`) auto-reconnect
+- Floating or docked dual-source timeline HUD (Google Earth, Esri Wayback, and aggregated mode) with timelapse playback and zoom lock
+- A/B swipe & blink comparison, Tile QA Grid overlay, snapshot layers, and `.qgz` project auto-reconnect
 - Click-to-identify probe with tile boundary highlight, multi-temporal filmstrip, and expandable multi-zoom metadata tree
+- Built-in quick export dialog, settings/diagnostics panel, and 4 Processing Toolbox algorithms (`download`, `catalog`, `batch`, `qa_grid`)
 
-Copy or symlink `qgis/gehi_qgis` into your QGIS plugins directory, enable **GEHi Historical Imagery** in Plugin Manager, and point it to the `gehi` CLI binary (auto-detected from `PATH` or local build).
+**Install (choose either method):**
+
+1. **QGIS Plugin Repository (recommended, auto-updates)**: Open **Plugins → Manage and Install Plugins → Settings → Add...** and enter:
+   ```text
+   https://github.com/P-Coke/GEHi/releases/latest/download/plugins.xml
+   ```
+   Then search and install **GEHi Historical Imagery**.
+2. **Install from ZIP**: Download `gehi_qgis-<version>.zip` from [GitHub Releases](https://github.com/P-Coke/GEHi/releases) and install via **Plugins → Manage and Install Plugins → Install from ZIP**.
+
+Press `Ctrl+Alt+G` (or click the GEHi toolbar icon) to launch; if the `gehi` CLI binary is not yet installed, the plugin can download and verify it automatically on first use.
 
 ## 3. CLI
 
