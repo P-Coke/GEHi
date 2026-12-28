@@ -37,6 +37,7 @@ from ..compat import (
     NetworkAttribute,
     NetworkError,
     TextInteractionFlag,
+    configure_loopback_nam,
     exec_dialog,
     monospace_font,
 )
@@ -254,7 +255,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self._state = state
         self._server_info = server_info
-        self._nam = QNetworkAccessManager(self)
+        self._nam = configure_loopback_nam(QNetworkAccessManager(self))
         self._active_replies: set[QNetworkReply] = set()
         self._initial_binary_path = get_configured_binary_path()
 

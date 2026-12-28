@@ -110,8 +110,16 @@ def compute_sha256(path: str | Path) -> str:
 def package_plugin_zip(
     plugin_dir: str | Path,
     out_dir: str | Path,
+    *,
+    bundle_binary: str | Path | None = None,
+    platform_tag: str = "",
 ) -> tuple[Path, str]:
-    """Packages `plugin_dir` into `<out_dir>/<plugin_name>-<version>.zip` and returns `(zip_path, sha256)`."""
+    """Packages `plugin_dir` into a release ZIP and returns `(zip_path, sha256)`.
+
+    When `bundle_binary` is provided, embeds it at `<plugin_name>/bin/<binary_name>`
+    (preserving Unix `0o755` executable mode in ZIP metadata for macOS/Linux binaries)
+    and names the archive `<plugin_name>-<version>-<platform_tag>.zip`.
+    """
     src_dir = Path(plugin_dir).resolve()
     if not src_dir.is_dir():
         raise FileNotFoundError(f"Plugin directory not found: {src_dir}")
@@ -120,9 +128,22 @@ def package_plugin_zip(
     version = meta["version"]
     root_name = src_dir.name
 
+    bin_path: Path | None = None
+    if bundle_binary is not None:
+        bin_path = Path(bundle_binary).resolve()
+        if not bin_path.is_file():
+            raise FileNotFoundError(f"Bundled CLI binary not found: {bin_path}")
+
     dest_dir = Path(out_dir)
     dest_dir.mkdir(parents=True, exist_ok=True)
-    zip_path = dest_dir / f"{root_name}-{version}.zip"
+    clean_tag = platform_tag.strip().strip("-")
+    if clean_tag:
+        zip_name = f"{root_name}-{version}-{clean_tag}.zip"
+    elif bin_path is not None:
+        zip_name = f"{root_name}-{version}-bundle.zip"
+    else:
+        zip_name = f"{root_name}-{version}.zip"
+    zip_path = dest_dir / zip_name
 
     files_to_pack: list[tuple[Path, str]] = []
     for candidate in sorted(src_dir.rglob("*")):
@@ -137,6 +158,15 @@ def package_plugin_zip(
     with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file_path, arcname in files_to_pack:
             zf.write(file_path, arcname=arcname)
+        if bin_path is not None:
+            arcname = f"{root_name}/bin/{bin_path.name}"
+            zi = zipfile.ZipInfo(arcname)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.date_time = datetime.now(timezone.utc).timetuple()[:6]
+            if not bin_path.name.lower().endswith(".exe"):
+                zi.create_system = 3  # Unix
+                zi.external_attr = 0o100755 << 16
+            zf.writestr(zi, bin_path.read_bytes())
 
     return zip_path, compute_sha256(zip_path)
 
@@ -228,6 +258,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Output directory for the packaged ZIP and plugins.xml (default: dist).",
     )
     parser.add_argument(
+        "--bundle-binary",
+        type=Path,
+        default=None,
+        help="Optional path to a platform gehi/gehi.exe binary to embed at gehi_qgis/bin/.",
+    )
+    parser.add_argument(
+        "--platform-tag",
+        type=str,
+        default="",
+        help="Optional platform suffix for the archive name (e.g. windows-x86_64, macos-arm64).",
+    )
+    parser.add_argument(
         "--download-base-url",
         type=str,
         default="",
@@ -247,7 +289,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     meta = parse_metadata_txt(args.plugin_dir / "metadata.txt")
-    zip_path, sha256 = package_plugin_zip(args.plugin_dir, args.out_dir)
+    zip_path, sha256 = package_plugin_zip(
+        args.plugin_dir,
+        args.out_dir,
+        bundle_binary=args.bundle_binary,
+        platform_tag=args.platform_tag,
+    )
 
     print(f"Plugin:  {meta['name']} {meta['version']}")
     print(f"Archive: {zip_path}")

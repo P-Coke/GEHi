@@ -68,6 +68,33 @@ _SOURCE_BADGE_LABELS: dict[str, str] = {
     "wayback": "Wayback",
 }
 
+# Keeps non-blocking cancelled QgsMapRendererParallelJob instances alive until `finished`
+# so closing Swipe while network tiles hang never blocks the GUI thread or triggers C++ UAF.
+_ORPHAN_CANCELLED_JOBS: list[Any] = []
+
+
+def _drain_job_non_blocking(job: Any) -> None:
+    if job is None:
+        return
+    if job not in _ORPHAN_CANCELLED_JOBS:
+        _ORPHAN_CANCELLED_JOBS.append(job)
+
+    def _release(j: Any = job) -> None:
+        if j in _ORPHAN_CANCELLED_JOBS:
+            _ORPHAN_CANCELLED_JOBS.remove(j)
+
+    try:
+        job.finished.connect(_release)
+    except Exception:
+        pass
+    try:
+        if hasattr(job, "cancelWithoutBlocking"):
+            job.cancelWithoutBlocking()
+        else:
+            job.cancel()
+    except Exception:
+        _release(job)
+
 
 def compute_swipe_clip_rect(
     width: int,
@@ -532,12 +559,12 @@ class SwipeCanvasOverlay(QgsMapCanvasItem):  # type: ignore[misc]
 
     def cleanup(self) -> None:
         self._cleaned_up = True
-        self._cancel_active_job(wait=True)
+        active = self._active_job
+        self._active_job = None
+        if active is not None:
+            _drain_job_non_blocking(active)
         for job in list(self._cancelled_jobs):
-            try:
-                job.cancel()
-            except Exception:
-                pass
+            _drain_job_non_blocking(job)
         self._cancelled_jobs.clear()
         self._image = None
         self._layer_b = None

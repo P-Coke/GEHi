@@ -5,6 +5,12 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      force_rust_rebuild:
+        description: "Force rebuilding Rust CLI binaries & Python wheels even if source hash matches latest release"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -13,8 +19,87 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  detect-changes:
+    name: Compute Source Hashes & Reuse Plan
+    runs-on: ubuntu-latest
+    outputs:
+      cli_hash: ${{ steps.hashes.outputs.cli_hash }}
+      py_hash: ${{ steps.hashes.outputs.py_hash }}
+      rebuild_cli: ${{ steps.hashes.outputs.rebuild_cli }}
+      rebuild_py: ${{ steps.hashes.outputs.rebuild_py }}
+      reuse_cli_tag: ${{ steps.hashes.outputs.reuse_cli_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute deterministic Git-tree hashes and compare with latest release
+        id: hashes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_REBUILD: ${{ github.event.inputs.force_rust_rebuild || 'false' }}
+        run: |
+          set -euo pipefail
+
+          CLI_HASH=$(git ls-tree -r HEAD -- Cargo.toml Cargo.lock crates/gehi-core crates/gehi-server crates/gehi-cli | LC_ALL=C sort | sha256sum | awk '{print $1}')
+          PY_HASH=$(git ls-tree -r HEAD -- Cargo.toml Cargo.lock pyproject.toml crates/gehi-core crates/gehi-py python/gehi | LC_ALL=C sort | sha256sum | awk '{print $1}')
+
+          echo "Current cli_hash: ${CLI_HASH}"
+          echo "Current py_hash:  ${PY_HASH}"
+
+          REBUILD_CLI="true"
+          REBUILD_PY="true"
+          REUSE_CLI_TAG=""
+
+          if [ "${FORCE_REBUILD}" != "true" ]; then
+            LATEST_TAG=$(gh release view --json tagName -q .tagName 2>/dev/null || true)
+            if [ -n "${LATEST_TAG}" ] && [ "${LATEST_TAG}" != "${GITHUB_REF_NAME}" ]; then
+              echo "Latest published release: ${LATEST_TAG}"
+              TMP_DIR=$(mktemp -d)
+              if gh release download "${LATEST_TAG}" -p "RUST_HASHES.json" -D "${TMP_DIR}" 2>/dev/null; then
+                PREV_CLI_HASH=$(jq -r '.cli_hash // ""' "${TMP_DIR}/RUST_HASHES.json")
+                PREV_PY_HASH=$(jq -r '.py_hash // ""' "${TMP_DIR}/RUST_HASHES.json")
+                ASSETS_JSON=$(gh release view "${LATEST_TAG}" --json assets -q '[.assets[].name]')
+
+                ALL_CLI_PRESENT="true"
+                for asset in \
+                  gehi-x86_64-pc-windows-msvc.zip \
+                  gehi-x86_64-unknown-linux-gnu.tar.gz \
+                  gehi-aarch64-unknown-linux-gnu.tar.gz \
+                  gehi-aarch64-apple-darwin.tar.gz \
+                  gehi-x86_64-apple-darwin.tar.gz; do
+                  if ! echo "${ASSETS_JSON}" | jq -e --arg a "${asset}" 'index($a) != null' >/dev/null; then
+                    ALL_CLI_PRESENT="false"
+                  fi
+                done
+
+                if [ "${CLI_HASH}" = "${PREV_CLI_HASH}" ] && [ "${ALL_CLI_PRESENT}" = "true" ]; then
+                  REBUILD_CLI="false"
+                  REUSE_CLI_TAG="${LATEST_TAG}"
+                  echo "CLI source hash unchanged -> will reuse 5 CLI binaries from ${LATEST_TAG}"
+                fi
+                if [ "${PY_HASH}" = "${PREV_PY_HASH}" ]; then
+                  REBUILD_PY="false"
+                  echo "Python wheel source hash unchanged -> will skip wheel/sdist rebuild"
+                fi
+              else
+                echo "No RUST_HASHES.json found on ${LATEST_TAG} -> full build required"
+              fi
+              rm -rf "${TMP_DIR}"
+            fi
+          fi
+
+          {
+            echo "cli_hash=${CLI_HASH}"
+            echo "py_hash=${PY_HASH}"
+            echo "rebuild_cli=${REBUILD_CLI}"
+            echo "rebuild_py=${REBUILD_PY}"
+            echo "reuse_cli_tag=${REUSE_CLI_TAG}"
+          } >> "${GITHUB_OUTPUT}"
+
   cli-binaries:
     name: CLI Binary (${{ matrix.target }})
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.rebuild_cli == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -83,6 +168,8 @@ jobs:
 
   python-wheels:
     name: Python Wheel (${{ matrix.os }} / ${{ matrix.target }})
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.rebuild_py == 'true'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -142,6 +229,8 @@ jobs:
 
   sdist:
     name: Python Source Distribution
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.rebuild_py == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -184,18 +273,93 @@ jobs:
 
   publish-release:
     name: Create GitHub Release
-    needs: [cli-binaries, python-wheels, sdist, qgis-plugin]
+    needs: [detect-changes, cli-binaries, python-wheels, sdist, qgis-plugin]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      always() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.detect-changes.result == 'success' &&
+      needs.qgis-plugin.result == 'success' &&
+      (needs.cli-binaries.result == 'success' || needs.cli-binaries.result == 'skipped') &&
+      (needs.python-wheels.result == 'success' || needs.python-wheels.result == 'skipped') &&
+      (needs.sdist.result == 'success' || needs.sdist.result == 'skipped')
     steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
       - uses: actions/download-artifact@v4
         with:
           path: all-artifacts
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
+      - name: Reuse unchanged CLI binaries from previous release (hash match)
+        if: needs.detect-changes.outputs.rebuild_cli == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE_TAG: ${{ needs.detect-changes.outputs.reuse_cli_tag }}
         run: |
+          set -euo pipefail
+          for asset in \
+            gehi-x86_64-pc-windows-msvc.zip \
+            gehi-x86_64-unknown-linux-gnu.tar.gz \
+            gehi-aarch64-unknown-linux-gnu.tar.gz \
+            gehi-aarch64-apple-darwin.tar.gz \
+            gehi-x86_64-apple-darwin.tar.gz; do
+            gh release download "${REUSE_TAG}" -p "${asset}" -D all-artifacts
+          done
+
+      - name: Assemble Windows & macOS offline all-in-one QGIS plugin bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE=$(mktemp -d)
+
+          if [ -f all-artifacts/gehi-x86_64-pc-windows-msvc.zip ]; then
+            mkdir -p "${STAGE}/win64"
+            unzip -q all-artifacts/gehi-x86_64-pc-windows-msvc.zip -d "${STAGE}/win64"
+            python scripts/package_qgis_plugin.py \
+              --plugin-dir qgis/gehi_qgis \
+              --out-dir all-artifacts \
+              --bundle-binary "${STAGE}/win64/gehi.exe" \
+              --platform-tag windows-x86_64
+          fi
+
+          if [ -f all-artifacts/gehi-aarch64-apple-darwin.tar.gz ]; then
+            mkdir -p "${STAGE}/mac-arm64"
+            tar -xzf all-artifacts/gehi-aarch64-apple-darwin.tar.gz -C "${STAGE}/mac-arm64"
+            python scripts/package_qgis_plugin.py \
+              --plugin-dir qgis/gehi_qgis \
+              --out-dir all-artifacts \
+              --bundle-binary "${STAGE}/mac-arm64/gehi" \
+              --platform-tag macos-arm64
+          fi
+
+          if [ -f all-artifacts/gehi-x86_64-apple-darwin.tar.gz ]; then
+            mkdir -p "${STAGE}/mac-x64"
+            tar -xzf all-artifacts/gehi-x86_64-apple-darwin.tar.gz -C "${STAGE}/mac-x64"
+            python scripts/package_qgis_plugin.py \
+              --plugin-dir qgis/gehi_qgis \
+              --out-dir all-artifacts \
+              --bundle-binary "${STAGE}/mac-x64/gehi" \
+              --platform-tag macos-x86_64
+          fi
+
+          rm -rf "${STAGE}"
+
+      - name: Write RUST_HASHES.json and SHA256SUMS.txt
+        shell: bash
+        env:
+          CLI_HASH: ${{ needs.detect-changes.outputs.cli_hash }}
+          PY_HASH: ${{ needs.detect-changes.outputs.py_hash }}
+        run: |
+          set -euo pipefail
+          printf '{"cli_hash":"%s","py_hash":"%s"}\n' "${CLI_HASH}" "${PY_HASH}" > all-artifacts/RUST_HASHES.json
           cd all-artifacts
+          rm -f SHA256SUMS.txt
           sha256sum * > SHA256SUMS.txt
 
       - name: Publish GitHub Release
@@ -206,9 +370,12 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI (OIDC Trusted Publishing)
-    needs: [publish-release]
+    needs: [detect-changes, publish-release]
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      vars.ENABLE_PYPI_PUBLISH == 'true' &&
+      needs.detect-changes.outputs.rebuild_py == 'true'
     environment:
       name: pypi
       url: https://pypi.org/p/gehi

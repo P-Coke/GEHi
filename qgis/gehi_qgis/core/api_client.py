@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 from qgis.PyQt.QtCore import QObject, QUrl, pyqtSignal
 from qgis.PyQt.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
-from ..compat import KnownHeaders, NetworkAttribute, NetworkError
+from ..compat import KnownHeaders, NetworkAttribute, NetworkError, configure_loopback_nam
 from .state import DateEntry, IdentifyResult, PointDatesResult, ServerInfo
 
 _FILMSTRIP_MAX_CONCURRENCY = 4
@@ -39,7 +39,7 @@ class GehiApiClient(QObject):
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
-        self._nam = QNetworkAccessManager(self)
+        self._nam = configure_loopback_nam(QNetworkAccessManager(self))
         self._server: ServerInfo | None = None
         self._slots: dict[str, QNetworkReply] = {}
         self._gens: dict[str, int] = {}

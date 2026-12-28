@@ -707,6 +707,7 @@ class GehiPlugin(QObject):
             return
         self.layers.ensure_active_layer()
         self.layers.trigger_dates_refresh()
+        self._refresh_swipe_label_a()
 
     def _on_date_changed(self, selector: str, display: str) -> None:
         if is_qt_alive(self.identify_dock):
@@ -975,6 +976,10 @@ class GehiPlugin(QObject):
 
     def _on_dates_failed(self, _gen: int, _err: str) -> None:
         self.state.set_dates_loading(False)
+        if self.state.source != "google_default":
+            self.state.set_dates_notice(
+                tr("Network error: check proxy settings or switch to Esri Wayback")
+            )
 
     def _on_identify_point_clicked(self, lon: float, lat: float, zoom: int) -> None:
         if not self.server.is_running:

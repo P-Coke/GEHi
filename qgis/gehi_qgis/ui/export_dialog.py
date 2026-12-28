@@ -39,6 +39,7 @@ from ..compat import (
     NetworkAttribute,
     NetworkError,
     TextInteractionFlag,
+    configure_loopback_nam,
     monospace_font,
 )
 from ..core.state import (
@@ -316,7 +317,7 @@ class ExportDialog(QDialog):
         self._state = state
         self._server_info = server_info
 
-        self._nam = QNetworkAccessManager(self)
+        self._nam = configure_loopback_nam(QNetworkAccessManager(self))
         self._plan_reply: QNetworkReply | None = None
         self._submit_reply: QNetworkReply | None = None
         self._poll_reply: QNetworkReply | None = None

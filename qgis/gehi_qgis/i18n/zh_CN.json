@@ -216,6 +216,7 @@
   "Native levels only": "仅独立数据层级",
   "Network & Cache": "网络与缓存",
   "Network & Proxy": "网络与代理",
+  "Network error: check proxy settings or switch to Esri Wayback": "网络异常：请检查代理设置或切换 Esri Wayback",
   "Next available date (Right)": "下一可用日期 (右方向键)",
   "No active vector layer selected in QGIS.": "当前未选中任何矢量图层。",
   "No dates in current viewport": "当前视口范围无可用日期",

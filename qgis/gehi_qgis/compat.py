@@ -402,6 +402,19 @@ def exec_dialog(dialog: QtWidgets.QDialog) -> int:
     return int(dialog.exec_())
 
 
+def configure_loopback_nam(nam: Any) -> Any:
+    """Forces direct loopback (`NoProxy`) on a `QNetworkAccessManager` talking to local `gehi serve`.
+
+    Prevents Windows/macOS system or broken VPN proxies from intercepting `127.0.0.1` calls.
+    """
+    try:
+        no_proxy_type = _scoped(QtNetwork.QNetworkProxy, "ProxyType", "NoProxy")
+        nam.setProxy(QtNetwork.QNetworkProxy(no_proxy_type))
+    except Exception:
+        pass
+    return nam
+
+
 def exec_menu(menu: QtWidgets.QMenu, pos: QtCore.QPoint) -> Any:
     if hasattr(menu, "exec"):
         return menu.exec(pos)

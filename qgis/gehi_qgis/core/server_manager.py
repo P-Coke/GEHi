@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import sys
 from pathlib import Path
 from typing import Any
@@ -239,6 +240,8 @@ class ServerManager(QObject):
             self.binaryMissing.emit()
             return False
 
+        ensure_executable(binary)
+
         self._stdout_buf = b""
         self._stderr_tail.clear()
         self._server_info = None
@@ -337,6 +340,20 @@ class ServerManager(QObject):
         detail = self._stderr_tail[-1] if self._stderr_tail else f"exit code {exit_code}"
         self._want_running = False
         self.serverError.emit(tr("GEHi service error: {error}", error=detail))
+
+
+def ensure_executable(path: str) -> None:
+    """Restores Unix executable mode bits when QGIS `Install from ZIP` strips them on macOS/Linux."""
+    if sys.platform == "win32":
+        return
+    p = Path(path)
+    if not p.is_file() or os.access(str(p), os.X_OK):
+        return
+    try:
+        cur_mode = p.stat().st_mode
+        p.chmod(cur_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    except OSError:
+        pass
 
 
 def is_executable_file(path: str) -> bool:

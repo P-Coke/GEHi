@@ -220,6 +220,7 @@ class LayerController(QObject):
         self._staging_layer_id: str | None = None
         self._staging_spec: LayerSpec | None = None
         self._staging_old_id: str | None = None
+        self._commit_scheduled: bool = False
 
         self._last_dates_bbox: tuple[float, float, float, float] | None = None
         self._last_dates_zoom: int | None = None
@@ -410,10 +411,14 @@ class LayerController(QObject):
             self._canvas.refresh()
 
     def _on_canvas_render_complete(self, _painter: Any = None) -> None:
-        if self._staging_layer_id is not None:
-            self._commit_staging_layer()
+        # Defer removeMapLayer out of QgsMapCanvas.renderComplete's C++ callback stack
+        # to avoid re-entrant QgsMapLayer destruction crashes while tiles are still cancelling.
+        if self._staging_layer_id is not None and not self._commit_scheduled:
+            self._commit_scheduled = True
+            QTimer.singleShot(0, self._commit_staging_layer)
 
     def _commit_staging_layer(self) -> None:
+        self._commit_scheduled = False
         self._staging_timer.stop()
         staging_id = self._staging_layer_id
         old_id = self._staging_old_id
@@ -428,9 +433,13 @@ class LayerController(QObject):
         if project.mapLayer(staging_id) is not None:
             self._active_layer_id = staging_id
         if old_id and old_id != staging_id and project.mapLayer(old_id) is not None:
-            project.removeMapLayer(old_id)
+            try:
+                project.removeMapLayer(old_id)
+            except Exception:
+                pass
 
     def _cancel_staging_layer(self) -> None:
+        self._commit_scheduled = False
         self._staging_timer.stop()
         staging_id = self._staging_layer_id
         self._staging_layer_id = None
@@ -440,7 +449,10 @@ class LayerController(QObject):
         if staging_id and QgsProject is not None:
             project = QgsProject.instance()
             if project.mapLayer(staging_id) is not None:
-                project.removeMapLayer(staging_id)
+                try:
+                    project.removeMapLayer(staging_id)
+                except Exception:
+                    pass
 
     def _create_raster_layer(self, server: ServerInfo, spec: LayerSpec, role: str) -> Any | None:
         if QgsRasterLayer is None:

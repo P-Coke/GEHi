@@ -124,8 +124,9 @@ class SyncGehiHttpClient:
             headers["Content-Type"] = "application/json"
 
         req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            with opener.open(req, timeout=self._timeout) as resp:
                 status = int(getattr(resp, "status", 200) or 200)
                 raw_bytes = resp.read()
         except urllib.error.HTTPError as exc:
